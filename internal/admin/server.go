@@ -84,6 +84,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /admin/api/overview", s.auth(s.handleOverview))
 	mux.HandleFunc("GET /admin/api/accounts", s.auth(s.handleAccounts))
+	mux.HandleFunc("POST /admin/api/accounts/usage/refresh", s.auth(s.csrf(s.handleAccountsUsageRefresh)))
+	mux.HandleFunc("POST /admin/api/accounts/{id}/usage/refresh", s.auth(s.csrf(s.handleAccountUsageRefresh)))
 	mux.HandleFunc("POST /admin/api/accounts/refresh", s.auth(s.csrf(s.handleRefreshAccounts)))
 	mux.HandleFunc("GET /admin/api/accounts/export", s.auth(s.handleExportAccounts))
 	mux.HandleFunc("POST /admin/api/accounts/import", s.auth(s.csrf(s.handleImportAccounts)))

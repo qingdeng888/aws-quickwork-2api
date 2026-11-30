@@ -71,6 +71,14 @@ type ProxyPool struct {
 	CheckInterval Duration `json:"check_interval"`
 }
 
+// Usage configures the optional per-account usage and quota synchronization.
+// The data it collects is display-only and never affects routing.
+type Usage struct {
+	Enabled         bool     `json:"enabled"`
+	RefreshInterval Duration `json:"refresh_interval"`
+	MaxAttempts     int      `json:"max_attempts"`
+}
+
 // Config is the server configuration stored in config.json.
 type Config struct {
 	Addr             string     `json:"addr"`
@@ -95,6 +103,7 @@ type Config struct {
 	OAuth            OAuth      `json:"oauth"`
 	WebUI            *WebUI     `json:"webui,omitempty"`
 	ProxyPool        *ProxyPool `json:"proxy_pool,omitempty"`
+	Usage            Usage      `json:"usage"`
 
 	// Path is the absolute config file path; not serialized.
 	Path string `json:"-"`
@@ -124,6 +133,11 @@ func Default() Config {
 			BuildStage:   "prod",
 			CallbackPort: 18080,
 			Timeout:      Duration(time.Hour),
+		},
+		Usage: Usage{
+			Enabled:         true,
+			RefreshInterval: Duration(5 * time.Minute),
+			MaxAttempts:     3,
 		},
 		ProxyPool: &ProxyPool{
 			Enabled:       true,
@@ -223,6 +237,12 @@ func applyDefaults(c *Config) {
 	}
 	if strings.TrimSpace(c.Locale) == "" {
 		c.Locale = d.Locale
+	}
+	if c.Usage.RefreshInterval <= 0 {
+		c.Usage.RefreshInterval = d.Usage.RefreshInterval
+	}
+	if c.Usage.MaxAttempts <= 0 {
+		c.Usage.MaxAttempts = d.Usage.MaxAttempts
 	}
 	if c.ProxyPool == nil {
 		c.ProxyPool = d.ProxyPool

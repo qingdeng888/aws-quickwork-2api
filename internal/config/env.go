@@ -134,6 +134,9 @@ func ApplyEnv(cfg *Config, lookup LookupEnv) ([]string, error) {
 		cfg.ProxyPool = defaults.ProxyPool
 	}
 	overrides = append(overrides,
+		override{"USAGE_ENABLED", boolean(&cfg.Usage.Enabled)},
+		override{"USAGE_REFRESH_INTERVAL", duration(&cfg.Usage.RefreshInterval)},
+		override{"USAGE_MAX_ATTEMPTS", number(&cfg.Usage.MaxAttempts)},
 		override{"PROXY_POOL_ENABLED", boolean(&cfg.ProxyPool.Enabled)},
 		override{"PROXY_POOL_TEST_URL", text(&cfg.ProxyPool.TestURL)},
 		override{"PROXY_POOL_CHECK_INTERVAL", duration(&cfg.ProxyPool.CheckInterval)},

@@ -35,6 +35,10 @@ type accountView struct {
 	LastError    string `json:"last_error"`
 	HasRefresh   bool   `json:"has_refresh"`
 	Status       string `json:"status"`
+	// Usage is the per-account call accounting; Quota the last official
+	// usage snapshot. Both are informational only.
+	Usage store.CallStats     `json:"usage"`
+	Quota store.QuotaSnapshot `json:"quota"`
 }
 
 func viewAccount(a *store.Account, refreshBefore time.Duration) accountView {
@@ -72,6 +76,8 @@ func viewAccount(a *store.Account, refreshBefore time.Duration) accountView {
 		LastError:    a.LastError,
 		HasRefresh:   a.RefreshToken != "",
 		Status:       status,
+		Usage:        a.Usage,
+		Quota:        a.Quota,
 	}
 	if a.ExpiresAt > 0 {
 		view.ExpiresIn = a.ExpiresAt - now.Unix()
