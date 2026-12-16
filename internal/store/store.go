@@ -3,7 +3,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +29,10 @@ type Account struct {
 	TenantURL string `json:"tenant_url"`
 	WSHost    string `json:"ws_host"`
 	WSPath    string `json:"ws_path"`
+	// DeviceID is the stable per-account device fingerprint the desktop app
+	// stores in profiles/<id>/device_id. It is sent as outpostId on the chat
+	// WebSocket, in session_connect/user_message, and for attachment delivery.
+	DeviceID string `json:"device_id"`
 
 	AccessToken  string `json:"-"`
 	RefreshToken string `json:"-"`
@@ -126,6 +132,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	tenant_url     TEXT NOT NULL DEFAULT '',
 	ws_host        TEXT NOT NULL DEFAULT '',
 	ws_path        TEXT NOT NULL DEFAULT '',
+	device_id      TEXT NOT NULL DEFAULT '',
 	access_token   TEXT NOT NULL DEFAULT '',
 	refresh_token  TEXT NOT NULL DEFAULT '',
 	id_token       TEXT NOT NULL DEFAULT '',
@@ -152,12 +159,95 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email_tenant ON accounts(email, tenant_url);
 CREATE INDEX IF NOT EXISTS idx_accounts_enabled ON accounts(disabled, id);
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	if err := s.ensureDeviceIDColumn(); err != nil {
+		return err
+	}
+	return s.ensureDeviceIDs()
+}
+
+// ensureDeviceIDColumn upgrades databases created before device_id existed.
+func (s *Store) ensureDeviceIDColumn() error {
+	rows, err := s.db.Query(`PRAGMA table_info(accounts)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	has := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "device_id" {
+			has = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE accounts ADD COLUMN device_id TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 
+// ensureDeviceIDs assigns a stable device id to accounts created before the
+// column existed. The ID is generated once and persisted, so later logins,
+// refreshes and restarts keep the same fingerprint.
+func (s *Store) ensureDeviceIDs() error {
+	rows, err := s.db.Query(`SELECT id FROM accounts WHERE device_id = '' OR device_id IS NULL`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := s.db.Exec(`UPDATE accounts SET device_id=? WHERE id=?`, NewDeviceID(), id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NewDeviceID returns a random RFC 4122 v4 UUID in the shape the desktop app
+// writes to its profile's device_id file.
+func NewDeviceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16]))
+}
+
 const columns = `id, email, display_name, provider, build_stage, region,
-	tenant_url, ws_host, ws_path, access_token, refresh_token, id_token,
+	tenant_url, ws_host, ws_path, device_id, access_token, refresh_token, id_token,
 	actor_arn, aws_account_id, account_name, client_id, client_secret,
 	issuer_url, idc_region, auth_endpoint, token_endpoint, redirect_uri,
 	user_info, expires_at, obtained_at, created_at, updated_at,
@@ -172,7 +262,7 @@ func scanAccount(row scanner) (*Account, error) {
 	var disabled int
 	err := row.Scan(
 		&a.ID, &a.Email, &a.DisplayName, &a.Provider, &a.BuildStage, &a.Region,
-		&a.TenantURL, &a.WSHost, &a.WSPath, &a.AccessToken, &a.RefreshToken, &a.IDToken,
+		&a.TenantURL, &a.WSHost, &a.WSPath, &a.DeviceID, &a.AccessToken, &a.RefreshToken, &a.IDToken,
 		&a.ActorARN, &a.AWSAccountID, &a.AccountName, &a.ClientID, &a.ClientSecret,
 		&a.IssuerURL, &a.IDCRegion, &a.AuthEndpoint, &a.TokenEndpoint, &a.RedirectURI,
 		&a.UserInfo, &a.ExpiresAt, &a.ObtainedAt, &a.CreatedAt, &a.UpdatedAt,
@@ -193,18 +283,21 @@ func (s *Store) Save(ctx context.Context, a *Account) error {
 		a.CreatedAt = now
 	}
 	a.UpdatedAt = now
+	if strings.TrimSpace(a.DeviceID) == "" {
+		a.DeviceID = NewDeviceID()
+	}
 	var disabled int
 	if a.Disabled {
 		disabled = 1
 	}
 	const q = `
 INSERT INTO accounts (email, display_name, provider, build_stage, region,
-	tenant_url, ws_host, ws_path, access_token, refresh_token, id_token,
+	tenant_url, ws_host, ws_path, device_id, access_token, refresh_token, id_token,
 	actor_arn, aws_account_id, account_name, client_id, client_secret,
 	issuer_url, idc_region, auth_endpoint, token_endpoint, redirect_uri,
 	user_info, expires_at, obtained_at, created_at, updated_at,
 	last_used_at, use_count, disabled, last_error)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(email, tenant_url) DO UPDATE SET
 	display_name=excluded.display_name,
 	provider=excluded.provider,
@@ -212,6 +305,7 @@ ON CONFLICT(email, tenant_url) DO UPDATE SET
 	region=excluded.region,
 	ws_host=excluded.ws_host,
 	ws_path=excluded.ws_path,
+	device_id=CASE WHEN accounts.device_id <> '' THEN accounts.device_id ELSE excluded.device_id END,
 	access_token=excluded.access_token,
 	refresh_token=excluded.refresh_token,
 	id_token=excluded.id_token,
@@ -231,29 +325,32 @@ ON CONFLICT(email, tenant_url) DO UPDATE SET
 	updated_at=excluded.updated_at,
 	disabled=accounts.disabled,
 	last_error=''
-RETURNING id`
+RETURNING id, device_id`
 	err := s.db.QueryRowContext(ctx, q,
 		a.Email, a.DisplayName, a.Provider, a.BuildStage, a.Region,
-		a.TenantURL, a.WSHost, a.WSPath, a.AccessToken, a.RefreshToken, a.IDToken,
+		a.TenantURL, a.WSHost, a.WSPath, a.DeviceID, a.AccessToken, a.RefreshToken, a.IDToken,
 		a.ActorARN, a.AWSAccountID, a.AccountName, a.ClientID, a.ClientSecret,
 		a.IssuerURL, a.IDCRegion, a.AuthEndpoint, a.TokenEndpoint, a.RedirectURI,
 		a.UserInfo, a.ExpiresAt, a.ObtainedAt, a.CreatedAt, a.UpdatedAt,
 		a.LastUsedAt, a.UseCount, disabled, a.LastError,
-	).Scan(&a.ID)
+	).Scan(&a.ID, &a.DeviceID)
 	return err
 }
 
 // Update rewrites a stored account after a token refresh.
 func (s *Store) Update(ctx context.Context, a *Account) error {
 	a.UpdatedAt = time.Now().Unix()
+	if strings.TrimSpace(a.DeviceID) == "" {
+		a.DeviceID = NewDeviceID()
+	}
 	_, err := s.db.ExecContext(ctx, `
 UPDATE accounts SET
-	display_name=?, provider=?, build_stage=?, region=?, tenant_url=?, ws_host=?, ws_path=?,
+	display_name=?, provider=?, build_stage=?, region=?, tenant_url=?, ws_host=?, ws_path=?, device_id=?,
 	access_token=?, refresh_token=?, id_token=?, actor_arn=?, aws_account_id=?, account_name=?,
 	client_id=?, client_secret=?, issuer_url=?, idc_region=?, auth_endpoint=?, token_endpoint=?,
 	redirect_uri=?, user_info=?, expires_at=?, obtained_at=?, updated_at=?, last_error=?
 WHERE id=?`,
-		a.DisplayName, a.Provider, a.BuildStage, a.Region, a.TenantURL, a.WSHost, a.WSPath,
+		a.DisplayName, a.Provider, a.BuildStage, a.Region, a.TenantURL, a.WSHost, a.WSPath, a.DeviceID,
 		a.AccessToken, a.RefreshToken, a.IDToken, a.ActorARN, a.AWSAccountID, a.AccountName,
 		a.ClientID, a.ClientSecret, a.IssuerURL, a.IDCRegion, a.AuthEndpoint, a.TokenEndpoint,
 		a.RedirectURI, a.UserInfo, a.ExpiresAt, a.ObtainedAt, a.UpdatedAt, a.LastError, a.ID,

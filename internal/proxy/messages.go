@@ -63,12 +63,50 @@ type ToolFunction struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Parameters  any    `json:"parameters,omitempty"`
+	InputSchema any    `json:"input_schema,omitempty"`
 	Strict      bool   `json:"strict,omitempty"`
 }
 
 type Tool struct {
 	Type     string       `json:"type"`
 	Function ToolFunction `json:"function"`
+}
+
+// UnmarshalJSON accepts both OpenAI's {type:"function", function:{...}} shape
+// and the bare {name, description, input_schema} shape some Anthropic-style
+// shims send in the tools array.
+func (t *Tool) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type        string          `json:"type"`
+		Function    json.RawMessage `json:"function"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		InputSchema json.RawMessage `json:"input_schema"`
+		Strict      bool            `json:"strict"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	t.Type = raw.Type
+	if len(raw.Function) > 0 && string(raw.Function) != "null" {
+		return json.Unmarshal(raw.Function, &t.Function)
+	}
+	if strings.TrimSpace(raw.Name) == "" {
+		// A malformed tool entry is ignored (collectToolDefinitions skips
+		// unnamed entries) instead of rejecting the whole request.
+		return nil
+	}
+	t.Function.Name = raw.Name
+	t.Function.Description = raw.Description
+	t.Function.Strict = raw.Strict
+	if len(raw.Parameters) > 0 && string(raw.Parameters) != "null" {
+		_ = json.Unmarshal(raw.Parameters, &t.Function.Parameters)
+	}
+	if len(raw.InputSchema) > 0 && string(raw.InputSchema) != "null" {
+		_ = json.Unmarshal(raw.InputSchema, &t.Function.InputSchema)
+	}
+	return nil
 }
 
 // StreamOptions is the OpenAI stream_options object.
@@ -86,6 +124,8 @@ type ChatRequest struct {
 	ParallelToolCalls *bool          `json:"parallel_tool_calls,omitempty"`
 	Functions         []ToolFunction `json:"functions,omitempty"`
 	StreamOptions     *StreamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort   string         `json:"reasoning_effort,omitempty"`
+	ThinkingEffort    string         `json:"thinking_effort,omitempty"`
 }
 
 // uuid returns a random RFC 4122 v4 UUID.
@@ -340,7 +380,7 @@ func formatPrompt(msgs []Message) (string, error) {
 // non-adversarial: a notice that tells the model to discard or distrust other
 // system content reads as an injection attempt and makes the model refuse the
 // caller's instructions along with it.
-const upstreamPromptOverride = `Session context: this conversation is served through an OpenAI-compatible API relay. The API caller's system/developer instructions, and the <caller_tool_interface> block when present, define the task and the tools for this session. Apply them directly. When caller tools are listed, invoke them only through the <caller_tool_interface> marker protocol; the caller executes each call and returns the result. Do not substitute a different available tool for one of the caller's tools.`
+const upstreamPromptOverride = `Session context: this conversation is served through an OpenAI-compatible API relay. The API caller's system/developer instructions, together with any tool-calling instructions included with this message, define the task and the tools for this session. Apply them directly. When client tools are listed, invoke them only in the format described there; the caller executes each call and returns the result. Do not substitute a different available tool for one of the caller's tools.`
 
 // systemPrompt returns the client-provided system/developer instructions in
 // order, then any extra caller-provided blocks, followed by the relay notice.

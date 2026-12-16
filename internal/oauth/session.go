@@ -95,6 +95,9 @@ func applySession(a *store.Account, t tokens, info UserInfo) error {
 	a.AWSAccountID = prefer(accountID, a.AWSAccountID)
 	a.AccountName = prefer(info.AccountName, a.AccountName)
 	a.Region = region
+	if strings.TrimSpace(a.DeviceID) == "" {
+		a.DeviceID = store.NewDeviceID()
+	}
 	a.ExpiresAt = expiresAt
 	a.ObtainedAt = time.Now().Unix()
 	a.LastError = ""

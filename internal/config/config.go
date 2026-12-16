@@ -76,15 +76,25 @@ type Config struct {
 	Surface          string   `json:"surface"`
 	OutpostID        string   `json:"outpost_id"`
 	WorkingSessionID string   `json:"working_session_id"`
-	Timezone         string   `json:"timezone"`
-	Locale           string   `json:"locale"`
-	ThinkingEffort   string   `json:"thinking_effort"`
-	ChatAgentID      string   `json:"chat_agent_id"`
-	KeepSessions     bool     `json:"keep_sessions"`
-	SessionReuse     bool     `json:"session_reuse"`
-	SessionTTL       Duration `json:"session_ttl"`
-	OAuth            OAuth    `json:"oauth"`
-	WebUI            *WebUI   `json:"webui,omitempty"`
+	// StableDeviceID sends each account's persisted device id as outpostId,
+	// matching the desktop profile's device_id. outpost_id, when set, overrides
+	// it for every account.
+	StableDeviceID bool   `json:"stable_device_id"`
+	Timezone       string `json:"timezone"`
+	Locale         string `json:"locale"`
+	ThinkingEffort string `json:"thinking_effort"`
+	ChatAgentID    string `json:"chat_agent_id"`
+	// ToolConvention selects how client tools are described to the model:
+	// "json" (honest need_tool JSON blocks, works on fast/balanced/smart) or
+	// "tag" (legacy <tool_call> markers).
+	ToolConvention        string   `json:"tool_convention"`
+	ToolSpecReanchorTurns int      `json:"tool_spec_reanchor_turns"`
+	ShowQuickTools        bool     `json:"show_quick_tools"`
+	KeepSessions          bool     `json:"keep_sessions"`
+	SessionReuse          bool     `json:"session_reuse"`
+	SessionTTL            Duration `json:"session_ttl"`
+	OAuth                 OAuth    `json:"oauth"`
+	WebUI                 *WebUI   `json:"webui,omitempty"`
 
 	// Path is the absolute config file path; not serialized.
 	Path string `json:"-"`
@@ -93,22 +103,26 @@ type Config struct {
 // Default returns the built-in configuration.
 func Default() Config {
 	return Config{
-		Addr:           "127.0.0.1:8080",
-		Database:       "data/quickwork.db",
-		APIKeys:        []string{},
-		Models:         []string{"smart", "fast", "balanced", "auto"},
-		DefaultModel:   "smart",
-		RequestTimeout: Duration(5 * time.Minute),
-		RefreshBefore:  Duration(10 * time.Minute),
-		MaxAttempts:    3,
-		AppVersion:     "1.2.4660",
-		Surface:        "QUICK_WORK_DESKTOP_WINDOWS",
-		Timezone:       "UTC",
-		Locale:         "en-US",
-		ThinkingEffort: "",
-		KeepSessions:   false,
-		SessionReuse:   true,
-		SessionTTL:     Duration(30 * time.Minute),
+		Addr:                  "127.0.0.1:8080",
+		Database:              "data/quickwork.db",
+		APIKeys:               []string{},
+		Models:                []string{"smart", "fast", "balanced", "auto"},
+		DefaultModel:          "smart",
+		RequestTimeout:        Duration(5 * time.Minute),
+		RefreshBefore:         Duration(10 * time.Minute),
+		MaxAttempts:           3,
+		AppVersion:            "1.2.4660",
+		Surface:               "QUICK_WORK_DESKTOP_WINDOWS",
+		StableDeviceID:        true,
+		Timezone:              "UTC",
+		Locale:                "en-US",
+		ThinkingEffort:        "",
+		ToolConvention:        "json",
+		ToolSpecReanchorTurns: 6,
+		ShowQuickTools:        true,
+		KeepSessions:          false,
+		SessionReuse:          true,
+		SessionTTL:            Duration(30 * time.Minute),
 		OAuth: OAuth{
 			Provider:     "social",
 			BuildStage:   "prod",
@@ -209,6 +223,12 @@ func applyDefaults(c *Config) {
 	if strings.TrimSpace(c.Locale) == "" {
 		c.Locale = d.Locale
 	}
+	if strings.TrimSpace(c.ToolConvention) == "" {
+		c.ToolConvention = d.ToolConvention
+	}
+	if c.ToolSpecReanchorTurns < 0 {
+		c.ToolSpecReanchorTurns = d.ToolSpecReanchorTurns
+	}
 	if strings.TrimSpace(c.OAuth.Provider) == "" {
 		c.OAuth.Provider = d.OAuth.Provider
 	}
@@ -249,6 +269,17 @@ func (c *Config) validate() error {
 	case "prod", "beta", "integ", "dev":
 	default:
 		return fmt.Errorf("oauth.build_stage must be prod, beta, integ or dev")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ToolConvention)) {
+	case "json", "tag":
+		c.ToolConvention = strings.ToLower(strings.TrimSpace(c.ToolConvention))
+	default:
+		return fmt.Errorf("tool_convention must be json or tag")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ThinkingEffort)) {
+	case "", "off", "low", "medium", "high", "max":
+	default:
+		return fmt.Errorf("thinking_effort must be empty, off, low, medium, high or max")
 	}
 	if c.WebUI == nil {
 		return fmt.Errorf("webui block is missing")

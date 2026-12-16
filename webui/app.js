@@ -853,7 +853,7 @@ function renderConfig() {
           </select>`)}
           ${field('会话内存 TTL session_ttl', `<input type="text" id="cfg-session-ttl" value="${esc(cfg.session_ttl)}" />`)}
           ${field('思考强度 thinking_effort', `<select id="cfg-thinking">
-            ${['', 'off', 'low', 'medium', 'high'].map((value) =>
+            ${['', 'off', 'low', 'medium', 'high', 'max'].map((value) =>
               `<option value="${value}" ${cfg.thinking_effort === value ? 'selected' : ''}>${value || '（服务端默认）'}</option>`).join('')}
           </select>`)}
           ${field('自定义 agent chat_agent_id', `<input type="text" id="cfg-agent" value="${esc(cfg.chat_agent_id)}" placeholder="留空使用内置 agent" />`)}
@@ -861,6 +861,19 @@ function renderConfig() {
           ${field('语言 locale', `<input type="text" id="cfg-locale" value="${esc(cfg.locale)}" />`)}
           ${field('appVersion', `<input type="text" id="cfg-app-version" value="${esc(cfg.app_version)}" />`)}
           ${field('surface', `<input type="text" id="cfg-surface" value="${esc(cfg.surface)}" />`)}
+          ${field('稳定设备 ID stable_device_id', `<select id="cfg-stable-device">
+            <option value="true" ${cfg.stable_device_id ? 'selected' : ''}>开启（每账号固定 outpostId）</option>
+            <option value="false" ${!cfg.stable_device_id ? 'selected' : ''}>关闭（发送空 outpostId）</option>
+          </select>`, '与桌面端一样按账号固定设备指纹')}
+          ${field('工具约定 tool_convention', `<select id="cfg-tool-convention">
+            <option value="json" ${cfg.tool_convention === 'json' ? 'selected' : ''}>json（need_tool 块，推荐）</option>
+            <option value="tag" ${cfg.tool_convention === 'tag' ? 'selected' : ''}>tag（旧 &lt;tool_call&gt; 文本）</option>
+          </select>`)}
+          ${field('工具规范重锚 tool_spec_reanchor_turns', `<input type="number" id="cfg-tool-reanchor" min="0" max="100" value="${esc(cfg.tool_spec_reanchor_turns)}" />`, '复用 thread 时每隔几轮重发一次完整工具规范；0 关闭')}
+          ${field('显示 Quick 内置工具 show_quick_tools', `<select id="cfg-show-quick-tools">
+            <option value="true" ${cfg.show_quick_tools ? 'selected' : ''}>开启（作为 reasoning_content 提示）</option>
+            <option value="false" ${!cfg.show_quick_tools ? 'selected' : ''}>关闭</option>
+          </select>`)}
         </div>
       </div>
 
@@ -931,6 +944,10 @@ async function saveConfig(button) {
     locale: value('cfg-locale').trim(),
     app_version: value('cfg-app-version').trim(),
     surface: value('cfg-surface').trim(),
+    stable_device_id: value('cfg-stable-device') === 'true',
+    tool_convention: value('cfg-tool-convention'),
+    tool_spec_reanchor_turns: Number(value('cfg-tool-reanchor')),
+    show_quick_tools: value('cfg-show-quick-tools') === 'true',
     oauth: {
       provider: value('cfg-oauth-provider'),
       build_stage: value('cfg-oauth-stage'),

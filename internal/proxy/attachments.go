@@ -157,7 +157,7 @@ func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name s
 
 	// 3. Bind the attachment to the conversation workspace. Without this path
 	// the model cannot see the file.
-	path, err := deliverAttachment(ctx, base, token, threadID, ref.ID)
+	path, err := deliverAttachment(ctx, base, token, threadID, ref.ID, sess.OutpostID, sess.WorkingSessionID)
 	if err != nil {
 		return ref, err
 	}
@@ -220,17 +220,29 @@ func waitAttachmentDLP(ctx context.Context, base, token, attachmentID string) er
 	return attachErr("attachment DLP scan did not settle")
 }
 
-func deliverAttachment(ctx context.Context, base, token, threadID, attachmentID string) (string, error) {
+func deliverAttachment(ctx context.Context, base, token, threadID, attachmentID, outpostID, workingSessionID string) (string, error) {
 	// The envelope's body is the already-decoded JSON document: the DataPlane
 	// deserializes invokeAgent verbatim (buildInvokeAgentEnvelope in the desktop
 	// main process parses the renderer's body string before sending it).
+	invoke := map[string]any{
+		"path":        "files/upload/" + url.PathEscape(threadID),
+		"queryParams": map[string]any{"_method": "POST"},
+		"body":        map[string]any{"attachmentId": attachmentID},
+	}
+	// The desktop stamps the same device fingerprint as the chat WebSocket on
+	// attachment delivery. outpostId must be a non-empty UUID for the server
+	// validation; fall back to a random one like the official client does.
+	if strings.TrimSpace(outpostID) == "" {
+		outpostID = uuid()
+	}
+	invoke["outpostId"] = outpostID
+	if strings.TrimSpace(workingSessionID) == "" {
+		workingSessionID = uuid()
+	}
+	invoke["workingSessionId"] = workingSessionID
 	event := map[string]any{
 		"eventType": "invokeAgent",
-		"eventBody": map[string]any{"invokeAgent": map[string]any{
-			"path":        "files/upload/" + url.PathEscape(threadID),
-			"queryParams": map[string]any{"_method": "POST"},
-			"body":        map[string]any{"attachmentId": attachmentID},
-		}},
+		"eventBody": map[string]any{"invokeAgent": invoke},
 	}
 	raw, err := json.Marshal(event)
 	if err != nil {
@@ -280,8 +292,9 @@ func tenantBase(raw string) (string, error) {
 func setAttachmentHeaders(req *http.Request, token string) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	// The DataPlane routes are browser-facing; the desktop app always sends
-	// this Origin.
+	// this Origin and a per-request internal trace id.
 	req.Header.Set("Origin", "https://quick.aws.com")
+	req.Header.Set("x-amzn-qs-internal-trace-id", uuid())
 }
 
 func firstPath(path string, files []pathEntry) string {

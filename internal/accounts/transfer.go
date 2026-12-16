@@ -34,6 +34,7 @@ type TransferAccount struct {
 	TenantURL string `json:"tenant_url,omitempty"`
 	WSHost    string `json:"ws_host,omitempty"`
 	WSPath    string `json:"ws_path,omitempty"`
+	DeviceID  string `json:"device_id,omitempty"`
 
 	AccessToken  string `json:"access_token,omitempty"`
 	RefreshToken string `json:"refresh_token,omitempty"`
@@ -93,6 +94,7 @@ func Export(ctx context.Context, st *store.Store, includeSecrets bool) (*ExportR
 			TenantURL:    account.TenantURL,
 			WSHost:       account.WSHost,
 			WSPath:       account.WSPath,
+			DeviceID:     account.DeviceID,
 			ActorARN:     account.ActorARN,
 			AWSAccountID: account.AWSAccountID,
 			AccountName:  account.AccountName,
@@ -184,6 +186,7 @@ func Import(ctx context.Context, st *store.Store, file *TransferFile, update boo
 			TenantURL:     tenant,
 			WSHost:        entry.WSHost,
 			WSPath:        entry.WSPath,
+			DeviceID:      entry.DeviceID,
 			AccessToken:   entry.AccessToken,
 			RefreshToken:  entry.RefreshToken,
 			IDToken:       entry.IDToken,
@@ -211,11 +214,16 @@ func Import(ctx context.Context, st *store.Store, file *TransferFile, update boo
 				res.Skipped++
 				continue
 			}
-			// Keep local state that is not part of the token set.
+			// Keep local state that is not part of the token set. The device
+			// fingerprint belongs to this installation's stored account, so an
+			// import that updates tokens must not change it.
 			account.Disabled = current.Disabled
 			account.CreatedAt = current.CreatedAt
 			account.UseCount = current.UseCount
 			account.LastUsedAt = current.LastUsedAt
+			if strings.TrimSpace(current.DeviceID) != "" {
+				account.DeviceID = current.DeviceID
+			}
 			if err := st.Save(ctx, account); err != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("account %d (%s): %v", i+1, email, err))
 				continue

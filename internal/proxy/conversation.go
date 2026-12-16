@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -20,6 +21,16 @@ type conversation struct {
 	messages     []Message
 	systemPrompt string
 	lastUsed     atomic.Int64
+
+	// Tool state for a reused upstream thread. The full tool spec is sent once
+	// per thread, tool additions only send their new specs, and argument /
+	// dropped-call corrections ride the next turn.
+	toolNames     map[string]bool
+	specTurns     int
+	argErrors     []string
+	droppedReason string
+	droppedName   string
+	salvageCalls  []ToolCallReply
 }
 
 func (c *conversation) touch() {
@@ -39,6 +50,62 @@ func (c *conversation) reset() {
 	c.accountID = 0
 	c.messages = nil
 	c.systemPrompt = ""
+	c.toolNames = nil
+	c.specTurns = 0
+	c.argErrors = nil
+	c.droppedReason = ""
+	c.droppedName = ""
+	c.salvageCalls = nil
+}
+
+// correctionPrefix renders the notes a reused thread carries into its next
+// turn: invalid-argument feedback, tools interrupted by native-channel
+// salvage, and an incomplete tool request that the next turn should resend.
+func (c *conversation) correctionPrefix(convention string) string {
+	var parts []string
+	if len(c.argErrors) > 0 {
+		parts = append(parts, fmt.Sprintf(
+			"[Corrections — your previous tool call(s) had invalid arguments and failed on the client: %s. Fix the arguments and call again.]",
+			strings.Join(c.argErrors, "; ")))
+	}
+	if len(c.salvageCalls) > 0 {
+		lines := make([]string, 0, len(c.salvageCalls))
+		for _, call := range c.salvageCalls {
+			lines = append(lines, fmt.Sprintf("[called tool %s(%s)]", call.Name, call.Arguments))
+		}
+		body := "assistant: " + strings.Join(lines, "\n")
+		if convention == "tag" {
+			parts = append(parts, "[Your previous turn was interrupted after you called these tools; the client executed them. Ignore any \"Unknown tool\" error recorded for them: they run on the client, so keep calling client tools with <tool_call> blocks.]\n"+body)
+		} else {
+			parts = append(parts, "[Your previous turn was interrupted after you called these tools; the client executed them. Ignore any \"Unknown tool\" error recorded for them: they run on the client, so keep requesting client tools with ```json need_tool blocks.]\n"+body)
+		}
+	}
+	if c.droppedReason != "" {
+		namePart := ""
+		if c.droppedName != "" {
+			namePart = " for " + c.droppedName
+		}
+		var note string
+		if convention == "tag" {
+			if c.droppedReason == "unterminated" {
+				note = fmt.Sprintf("[Note: your previous <tool_call>%s was cut off before </tool_call>, so the client never ran it. Call it again; if the content is long, split it into several smaller calls.]", namePart)
+			} else {
+				note = fmt.Sprintf("[Note: your previous <tool_call>%s was not valid JSON, so the client never ran it. Call it again with valid JSON (escape newlines and quotes inside strings).]", namePart)
+			}
+		} else {
+			if c.droppedReason == "unterminated" {
+				note = fmt.Sprintf("[Note: your previous tool request%s was cut off before the JSON block was complete, so it never ran. Send it again as a complete ```json need_tool block; if the content is long, split it into several smaller requests.]", namePart)
+			} else {
+				note = fmt.Sprintf("[Note: your previous tool request%s was not valid JSON, so it never ran. Send it again as a complete, valid ```json need_tool block (escape newlines and quotes inside strings).]", namePart)
+			}
+		}
+		note += fmt.Sprintf(" Any error for %s below is just the placeholder for that failed call.", invalidToolCallName)
+		parts = append(parts, note)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\n\n") + "\n\n"
 }
 
 // delta returns the messages added since the last forwarded turn. A false
@@ -118,11 +185,12 @@ func (s *conversationStore) release(c *conversation) {
 }
 
 // conversationKey identifies one OpenAI conversation. A client-provided
-// X-Conversation-Id or X-Thread-Id wins; otherwise the full system prompt
-// (including tool definitions) plus the first user message is used so the key
-// stays stable while the transcript grows.
+// conversation/thread/session-affinity header wins; otherwise the caller's
+// system prompt (without tool definitions, which are tracked per thread) plus
+// the first user message is used so the key stays stable while the transcript
+// grows and even when tools are added mid-session.
 func conversationKey(r *http.Request, req *ChatRequest, fullSystemPrompt string) string {
-	for _, header := range []string{"X-Conversation-Id", "X-Thread-Id"} {
+	for _, header := range []string{"X-Conversation-Id", "X-Thread-Id", "X-Magpie-Session", "X-Session-Id", "X-Session-Affinity"} {
 		if id := strings.TrimSpace(r.Header.Get(header)); id != "" {
 			return "h:" + id
 		}
