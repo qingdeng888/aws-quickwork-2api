@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -25,6 +26,9 @@ const (
 	defaultWSPath        = "/streaming/quickwork-chat-bidirectional-stream"
 	defaultGatewayWSPath = "/ws/service/SpaceNeedleConversationService/operation/ChatBidirectionalStream"
 	maxUserMessageBytes  = 63 * 1024
+	// The desktop waits for session_established/connected before sending
+	// user_message; a message sent before the ack can be dropped server-side.
+	sessionAckTimeout = 8 * time.Second
 )
 
 // ErrUserMessageTooLarge means the user_message frame cannot fit under the
@@ -45,12 +49,23 @@ func NewUpstream(cfg *config.Config) *Upstream {
 
 // ChatInput is one upstream turn.
 type ChatInput struct {
-	Prompt        string
-	Model         string
-	ThreadID      string
-	Title         string
-	SystemPrompt  string
-	ChatAgentID   string
+	Prompt string
+	// TextPrefix is prepended to the user text only when UseCustomPrompt is
+	// set (the tag-convention tool preamble). Caller instructions travel in
+	// SystemPrompt via custom_prompt in that mode.
+	TextPrefix      string
+	UseCustomPrompt bool
+	SetSystemPrompt bool
+	Model           string
+	ThreadID        string
+	Title           string
+	SystemPrompt    string
+	ChatAgentID     string
+	ThinkingEffort  string
+	// ClientTools holds the caller's tool names (original and any upstream
+	// alias). Native tool events naming one of them are salvaged as regular
+	// client tool calls and stop the upstream turn before it rewrites them.
+	ClientTools   map[string]bool
 	CreateSession bool
 	DeleteSession bool
 }
@@ -71,20 +86,40 @@ type Usage struct {
 	CacheWriteTokens int
 	CostUSD          *float64
 	Credits          []store.CreditUsage
+	ContextWindow    int
+	ResolvedModel    string
 }
 
+// add folds one agentic step's usage into the turn total. Each step re-reads
+// the whole thread, so the prompt side (and its cache details) is the latest
+// step's value rather than a sum — clients size their context window from
+// prompt_tokens. Completions accumulate across steps.
 func (u *Usage) add(v Usage) {
-	u.PromptTokens += max(v.PromptTokens, 0)
+	if v.PromptTokens > 0 {
+		u.PromptTokens = v.PromptTokens
+		u.CacheReadTokens = v.CacheReadTokens
+		u.CacheWriteTokens = v.CacheWriteTokens
+	} else if u.PromptTokens == 0 && v.TotalTokens > 0 {
+		u.TotalTokens = v.TotalTokens
+	}
 	u.CompletionTokens += max(v.CompletionTokens, 0)
-	u.TotalTokens += max(v.PromptTokens, 0) + max(v.CompletionTokens, 0)
-	u.CacheReadTokens += max(v.CacheReadTokens, 0)
-	u.CacheWriteTokens += max(v.CacheWriteTokens, 0)
+	if v.PromptTokens > 0 {
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	} else if u.PromptTokens == 0 && v.TotalTokens > 0 {
+		u.TotalTokens = v.TotalTokens + u.CompletionTokens - v.CompletionTokens
+	}
 	if v.CostUSD != nil && *v.CostUSD >= 0 && !math.IsNaN(*v.CostUSD) && !math.IsInf(*v.CostUSD, 0) {
 		if u.CostUSD == nil {
 			value := 0.0
 			u.CostUSD = &value
 		}
 		*u.CostUSD += *v.CostUSD
+	}
+	if v.ContextWindow > 0 {
+		u.ContextWindow = v.ContextWindow
+	}
+	if strings.TrimSpace(v.ResolvedModel) != "" {
+		u.ResolvedModel = v.ResolvedModel
 	}
 }
 
@@ -99,6 +134,7 @@ type EventFunc func(StreamEvent) error
 
 type ChatResult struct {
 	Text      string
+	Reasoning string
 	ToolCalls []ToolCallState
 	Usage     Usage
 	ThreadID  string
@@ -169,6 +205,7 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 		return conn.WriteMessage(messageType, frame)
 	}
 
@@ -185,9 +222,12 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				writeMu.Lock()
-				_ = conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
-				writeMu.Unlock()
+				// The desktop sends a JSON ping event (millisecond timestamp),
+				// not a WebSocket control frame.
+				_ = send(map[string]any{
+					"type":    "ping",
+					"payload": map[string]any{"timestamp": time.Now().UnixMilli()},
+				})
 			}
 		}
 	}()
@@ -216,6 +256,12 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Best effort: stop the upstream turn and delete the session
+			// before closing, even when the request was cancelled.
+			_ = send(map[string]any{
+				"type":    "stop_generation",
+				"payload": map[string]any{"thread_id": threadID},
+			})
 			sendDelete()
 			_ = conn.Close()
 		case <-connDone:
@@ -245,6 +291,12 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err := send(map[string]any{"type": "federate_status", "payload": map[string]any{}}); err != nil {
 		return ChatResult{}, fmt.Errorf("send federate_status: %w", err)
 	}
+	// Wait for session_established/connected before sending the first
+	// user_message. Bounded: a nonconforming server must not hang connect.
+	pendingFrames, err := u.waitSessionAck(ctx, conn, gateway)
+	if err != nil {
+		return ChatResult{}, err
+	}
 	if in.CreateSession {
 		if err := send(map[string]any{
 			"type":    "session_create",
@@ -254,8 +306,14 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		}
 	}
 
+	textFor := func(transcript string) string {
+		if in.UseCustomPrompt {
+			return joinNonEmpty(in.TextPrefix, transcript)
+		}
+		return relayPrompt(in.SystemPrompt, transcript)
+	}
 	payload := map[string]any{
-		"text":               relayPrompt(in.SystemPrompt, in.Prompt),
+		"text":               textFor(in.Prompt),
 		"send_origin":        "programmatic",
 		"had_physical_input": false,
 		"surfaceType":        sess.Surface,
@@ -267,22 +325,36 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		"agent_mode":         in.Model,
 		"user_timezone":      u.cfg.Timezone,
 		"user_locale":        u.cfg.Locale,
-		"chat_agent_id":      nil,
 		"auto_routing":       false,
-		"web_search_enabled": false,
 		"pre_approved_tools": []any{},
 		"preload_skills":     []any{},
 		"panel_edits":        []any{},
-		"custom_prompt":      nil,
+	}
+	if len(in.ClientTools) > 0 {
+		// Quick's runtime otherwise injects a server-side search prohibition
+		// that can bypass the caller's tools. Leave normal chats untouched.
+		payload["web_search_enabled"] = false
+	}
+	if in.UseCustomPrompt {
+		if strings.TrimSpace(in.SystemPrompt) != "" {
+			payload["custom_prompt"] = in.SystemPrompt
+			if in.SetSystemPrompt {
+				payload["system_prompt"] = "Follow the application instructions supplied for this turn."
+			}
+		}
 	}
 	if id := strings.TrimSpace(in.ChatAgentID); id != "" {
 		payload["chat_agent_id"] = id
 	}
-	// The service ignores a per-turn "system_prompt" field and treats
-	// "custom_prompt" as low-trust saved preferences, so caller instructions are
-	// carried at the head of the user_message text instead (see relayPrompt).
-	if u.cfg.ThinkingEffort != "" {
-		payload["thinking_effort"] = u.cfg.ThinkingEffort
+	// Instructions travel either through Quick's per-turn custom_prompt
+	// channel (reference-verified desktop behavior) or, in legacy user_text
+	// mode, at the head of the user turn (see relayPrompt).
+	effort := strings.TrimSpace(in.ThinkingEffort)
+	if effort == "" {
+		effort = strings.TrimSpace(u.cfg.ThinkingEffort)
+	}
+	if effort != "" {
+		payload["thinking_effort"] = effort
 	}
 
 	// A single user_message is capped at 64 KB. When the caller's prompt is
@@ -299,13 +371,14 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 				if attErr != nil {
 					log.Printf("user_message attachment unavailable thread=%s bytes=%d: %v", threadID, len(in.Prompt), attErr)
 				} else if att.Path != "" {
-					payload["text"] = relayPrompt(in.SystemPrompt, attachmentShortText(att.Name))
+					payload["text"] = textFor(attachmentShortText(att.Name))
 					meta := map[string]any{
-						"type":     "file",
-						"name":     att.Name,
-						"size":     att.Size,
-						"mimeType": attachmentMimeType,
-						"path":     att.Path,
+						"type":          "file",
+						"name":          att.Name,
+						"size":          att.Size,
+						"mimeType":      attachmentMimeType,
+						"path":          att.Path,
+						"contentSha256": att.SHA256,
 					}
 					if att.ID != "" {
 						meta["attachmentId"] = att.ID
@@ -325,7 +398,7 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		return ChatResult{}, fmt.Errorf("send user_message: %w", err)
 	}
 
-	result, err := u.readEvents(ctx, conn, gateway, threadID, onEvent)
+	result, err := u.readEvents(ctx, conn, gateway, threadID, pendingFrames, in.ClientTools, send, onEvent)
 	result.ThreadID = threadID
 	sendDelete()
 	if err != nil {
@@ -379,8 +452,16 @@ func (u *Upstream) dialInfo(sess *Session) (wsURL string, headers http.Header, g
 		if sess.OutpostID != "" {
 			q.Set("outpostId", sess.OutpostID)
 		}
-		if sess.WorkingSessionID != "" {
-			q.Set("workingSessionId", sess.WorkingSessionID)
+		if strings.TrimSpace(sess.WorkingSessionID) == "" {
+			sess.WorkingSessionID = uuid()
+		}
+		// The desktop opens each WebSocket with a fresh workingSessionId and
+		// stamps its app channel (prod/beta/…).
+		q.Set("workingSessionId", sess.WorkingSessionID)
+		if strings.TrimSpace(sess.Channel) != "" {
+			q.Set("channel", sess.Channel)
+		} else {
+			q.Set("channel", "prod")
 		}
 		// Social AIDP transports accept the bearer in the query; enterprise
 		// relies on the Authorization header injected below.
@@ -408,71 +489,167 @@ type creditSnapshot struct {
 	amount *float64
 }
 
-func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, onEvent EventFunc) (ChatResult, error) {
+func decodeWSFrames(msgType int, data []byte, gateway bool) ([]string, error) {
+	if msgType == websocket.TextMessage {
+		return []string{string(data)}, nil
+	}
+	if gateway {
+		return gatewayDecode(data)
+	}
+	return aidpDecode(data)
+}
+
+// waitSessionAck waits for session_established/connected before the first
+// user_message. An error frame during the handshake fails the connect instead
+// of being dropped before any waiter exists. A timeout proceeds, matching a
+// bounded wait for nonconforming servers.
+func (u *Upstream) waitSessionAck(ctx context.Context, conn *websocket.Conn, gateway bool) ([]string, error) {
+	deadline := time.Now().Add(sessionAckTimeout)
+	var pending []string
+	for {
+		if err := ctx.Err(); err != nil {
+			return pending, err
+		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return pending, nil
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		msgType, data, err := conn.ReadMessage()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return pending, nil
+			}
+			return pending, fmt.Errorf("upstream WebSocket handshake: %w", err)
+		}
+		frames, decodeErr := decodeWSFrames(msgType, data, gateway)
+		if decodeErr != nil && len(frames) == 0 {
+			return pending, fmt.Errorf("upstream handshake decode: %w", decodeErr)
+		}
+		for _, frame := range frames {
+			var env struct {
+				Type      string          `json:"type"`
+				Payload   json.RawMessage `json:"payload"`
+				Message   string          `json:"message"`
+				Error     string          `json:"error"`
+				Code      string          `json:"code"`
+				ErrorCode string          `json:"error_code"`
+			}
+			if json.Unmarshal([]byte(frame), &env) != nil {
+				continue
+			}
+			switch env.Type {
+			case "session_established", "connected":
+				return pending, nil
+			case "error", "session_error", "limit_exceeded_exception":
+				message := env.Message
+				if message == "" {
+					message = env.Error
+				}
+				code := env.Code
+				if code == "" {
+					code = env.ErrorCode
+				}
+				return pending, fmt.Errorf("upstream handshake %s: %s", env.Type, errorText(env.Payload, message, code))
+			}
+			pending = append(pending, frame)
+		}
+	}
+}
+
+func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, initialFrames []string, clientTools map[string]bool, send func(any) error, onEvent EventFunc) (ChatResult, error) {
 	var result ChatResult
 	var text strings.Builder
+	var reasoning strings.Builder
 	sawMessageComplete := false
 	turnComplete := false
 	var completeDeadline time.Time
 	eventCounts := make(map[string]int)
 
-	toolCalls := make(map[string]*ToolCallState)
-	toolOrder := make([]string, 0, 2)
-	toolSent := make(map[string]bool)
-	rawArgs := make(map[string]string)
-	argsPartial := make(map[string]bool)
+	// Native client-tool salvage state. Quick's own agent tools are executed
+	// server-side; when one of those events names a caller-declared tool we
+	// surface it as a client tool call and stop the turn before Quick reports
+	// "Unknown tool" and rewrites the request as plain text.
+	type nativeCall struct {
+		state   *ToolCallState
+		raw     strings.Builder
+		hasArgs bool
+	}
+	native := make(map[string]*nativeCall)
+	nativeOrder := make([]string, 0, 2)
+	salvaged := make(map[string]bool)
+	pendingNative := make(map[string]bool)
 
-	getTool := func(id, name string) *ToolCallState {
+	matchesClient := func(name string) bool {
+		name = strings.TrimSpace(name)
+		if name == "" || len(clientTools) == 0 {
+			return false
+		}
+		if clientTools[name] {
+			return true
+		}
+		lower := strings.ToLower(name)
+		for candidate := range clientTools {
+			if strings.ToLower(candidate) == lower {
+				return true
+			}
+		}
+		return false
+	}
+	getNative := func(id, name string) *nativeCall {
+		name = strings.TrimSpace(name)
+		if !matchesClient(name) {
+			return nil
+		}
 		id = strings.TrimSpace(id)
 		if id == "" {
 			id = "call_" + strings.ReplaceAll(uuid(), "-", "")
 		}
-		tc := toolCalls[id]
-		if tc == nil {
-			tc = &ToolCallState{ID: id}
-			toolCalls[id] = tc
-			toolOrder = append(toolOrder, id)
+		nc := native[id]
+		if nc == nil {
+			nc = &nativeCall{state: &ToolCallState{ID: id, Name: name}}
+			native[id] = nc
+			nativeOrder = append(nativeOrder, id)
+		} else if name != "" {
+			nc.state.Name = name
 		}
-		if n := strings.TrimSpace(name); n != "" {
-			tc.Name = n
-		}
-		return tc
+		return nc
 	}
-	setToolArgs := func(tc *ToolCallState, raw json.RawMessage) {
-		if tc == nil || len(raw) == 0 {
+	setNativeArgs := func(nc *nativeCall, raw json.RawMessage) {
+		if nc == nil || len(raw) == 0 {
 			return
 		}
-		rawArgs[tc.ID] = rawArgumentText(raw)
-		argsPartial[tc.ID] = false
-		tc.Arguments = normalizeArguments(raw)
-	}
-	appendToolArgs := func(tc *ToolCallState, delta string) {
-		if tc == nil || delta == "" {
+		textArgs := rawArgumentText(raw)
+		if strings.TrimSpace(textArgs) == "" || strings.TrimSpace(textArgs) == "null" {
 			return
 		}
-		// tool_progress carries an input fragment. Once a tool has been
-		// finalized by tool_arguments/tool_call, later progress deltas are
-		// ignored instead of corrupting the JSON.
-		if !argsPartial[tc.ID] && strings.TrimSpace(tc.Arguments) != "{}" && strings.TrimSpace(tc.Arguments) != "" {
+		nc.raw.Reset()
+		nc.raw.WriteString(textArgs)
+		nc.state.Arguments = normalizeArguments(raw)
+		nc.hasArgs = true
+	}
+	appendNativeArgs := func(nc *nativeCall, delta string) {
+		if nc == nil || delta == "" {
 			return
 		}
-		rawArgs[tc.ID] += delta
-		argsPartial[tc.ID] = true
-		tc.Arguments = normalizeArguments(json.RawMessage(rawArgs[tc.ID]))
+		nc.raw.WriteString(delta)
+		nc.state.Arguments = normalizeArguments(json.RawMessage(nc.raw.String()))
+		nc.hasArgs = true
 	}
-	emitTool := func(tc *ToolCallState) error {
-		if tc == nil || onEvent == nil || toolSent[tc.ID] {
-			return nil
+	stopGeneration := func() {
+		if send != nil {
+			_ = send(map[string]any{
+				"type":    "stop_generation",
+				"payload": map[string]any{"thread_id": threadID},
+			})
 		}
-		toolSent[tc.ID] = true
-		copy := *tc
-		return onEvent(StreamEvent{Type: "tool_call", ToolCall: &copy})
 	}
-
 	creditSnapshots := make(map[string]creditSnapshot)
 	currentMessageID := "turn"
 	finish := func() (ChatResult, error) {
 		result.Text = text.String()
+		result.Reasoning = reasoning.String()
 		creditTotals := make(map[string]float64)
 		for _, credit := range creditSnapshots {
 			if credit.amount != nil {
@@ -489,28 +666,22 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			result.Usage.Credits = append(result.Usage.Credits, store.CreditUsage{Unit: unit, Amount: creditTotals[unit]})
 		}
 		result.ToolCalls = result.ToolCalls[:0]
-		for _, id := range toolOrder {
-			tc := toolCalls[id]
-			if tc == nil {
+		for _, id := range nativeOrder {
+			nc := native[id]
+			if nc == nil || nc.state == nil || !nc.hasArgs {
 				continue
 			}
-			if raw := strings.TrimSpace(rawArgs[id]); raw != "" {
-				tc.Arguments = normalizeArguments(json.RawMessage(raw))
+			if strings.TrimSpace(nc.state.Name) == "" {
+				continue
 			}
-			if strings.TrimSpace(tc.Name) == "" {
-				tc.Name = "unknown"
+			if strings.TrimSpace(nc.state.Arguments) == "" {
+				nc.state.Arguments = "{}"
 			}
-			if strings.TrimSpace(tc.Arguments) == "" {
-				tc.Arguments = "{}"
-			}
-			result.ToolCalls = append(result.ToolCalls, *tc)
-			if err := emitTool(tc); err != nil {
-				return result, err
-			}
+			result.ToolCalls = append(result.ToolCalls, *nc.state)
 		}
 		if len(eventCounts) > 0 {
-			log.Printf("upstream events thread=%s counts=%v text_chars=%d tool_calls=%d",
-				threadID, eventCounts, text.Len(), len(toolOrder))
+			log.Printf("upstream events thread=%s counts=%v text_chars=%d reasoning_chars=%d tool_calls=%d",
+				threadID, eventCounts, text.Len(), reasoning.Len(), len(result.ToolCalls))
 		}
 		return result, nil
 	}
@@ -521,10 +692,11 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		"stream_ended":   true,
 		"chat_complete":  true,
 	}
-	var pendingFrames []string
+	pendingFrames := append([]string(nil), initialFrames...)
 	for {
 		select {
 		case <-ctx.Done():
+			stopGeneration()
 			res, _ := finish()
 			return res, ctx.Err()
 		default:
@@ -547,35 +719,26 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 				// Partial output only counts as success once the turn reached
 				// a completion event; otherwise the answer may be cut short.
-				if turndone := turnComplete || (sawMessageComplete && (text.Len() > 0 || len(toolOrder) > 0)); turndone {
+				if turndone := turnComplete || (sawMessageComplete && (text.Len() > 0 || len(res.ToolCalls) > 0)); turndone {
 					return res, nil
 				}
-				if text.Len() > 0 || len(toolOrder) > 0 {
+				if text.Len() > 0 || len(res.ToolCalls) > 0 {
 					return res, fmt.Errorf("%w: upstream WebSocket read: %v", errTruncated, err)
 				}
 				return res, fmt.Errorf("upstream WebSocket read: %w", err)
 			}
-			if msgType == websocket.TextMessage {
-				pendingFrames = append(pendingFrames, string(data))
-			} else {
-				var frames []string
-				if gateway {
-					frames, err = gatewayDecode(data)
-				} else {
-					frames, err = aidpDecode(data)
-				}
-				if err != nil {
-					log.Printf("upstream frame decode: %v", err)
-					if len(frames) == 0 {
-						res, emitErr := finish()
-						if emitErr != nil {
-							return res, emitErr
-						}
-						return res, err
+			frames, decodeErr := decodeWSFrames(msgType, data, gateway)
+			if decodeErr != nil {
+				log.Printf("upstream frame decode: %v", decodeErr)
+				if len(frames) == 0 {
+					res, emitErr := finish()
+					if emitErr != nil {
+						return res, emitErr
 					}
+					return res, decodeErr
 				}
-				pendingFrames = append(pendingFrames, frames...)
 			}
+			pendingFrames = append(pendingFrames, frames...)
 		}
 		jsonStr := pendingFrames[0]
 		pendingFrames = pendingFrames[1:]
@@ -641,6 +804,18 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				credit.amount = payload.CostValue
 			}
 			creditSnapshots[messageID] = credit
+		case "thinking_delta":
+			delta := deltaText(env.Payload)
+			if delta == "" {
+				continue
+			}
+			reasoning.WriteString(delta)
+			if onEvent != nil {
+				if err := onEvent(StreamEvent{Type: "reasoning", Text: delta}); err != nil {
+					res, _ := finish()
+					return res, err
+				}
+			}
 		case "text_delta":
 			delta := deltaText(env.Payload)
 			if delta == "" {
@@ -674,40 +849,113 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			sawMessageComplete = true
 		case "turn_usage":
 			var p struct {
-				InputTokens      int      `json:"input_tokens"`
-				OutputTokens     int      `json:"output_tokens"`
-				TotalTokens      int      `json:"total_tokens"`
-				CacheReadTokens  int      `json:"cache_read_tokens"`
-				CacheWriteTokens int      `json:"cache_write_tokens"`
-				CostUSD          *float64 `json:"cost_usd"`
+				InputTokens          int      `json:"input_tokens"`
+				InputTokensCamel     int      `json:"inputTokens"`
+				OutputTokens         int      `json:"output_tokens"`
+				OutputTokensCamel    int      `json:"outputTokens"`
+				TotalTokens          int      `json:"total_tokens"`
+				TotalTokensCamel     int      `json:"totalTokens"`
+				CacheReadTokens      int      `json:"cache_read_tokens"`
+				CacheReadTokensAlt   int      `json:"cached_input_tokens"`
+				CacheReadTokensCamel int      `json:"cachedInputTokens"`
+				CacheWriteTokens     int      `json:"cache_write_tokens"`
+				CacheWriteCamel      int      `json:"cacheWriteTokens"`
+				CostUSD              *float64 `json:"cost_usd"`
+				CostUSDCamel         *float64 `json:"costUsd"`
+				ContextWindow        int      `json:"context_window"`
+				ContextWindowCamel   int      `json:"contextWindow"`
+				ResolvedModel        string   `json:"resolved_model_id"`
+				ServedModel          string   `json:"served_model_id"`
 			}
 			if err := json.Unmarshal(env.Payload, &p); err == nil {
+				input := firstNonZeroInt(p.InputTokens, p.InputTokensCamel)
+				output := firstNonZeroInt(p.OutputTokens, p.OutputTokensCamel)
+				cacheRead := firstNonZeroInt(p.CacheReadTokens, p.CacheReadTokensAlt, p.CacheReadTokensCamel)
+				cacheWrite := firstNonZeroInt(p.CacheWriteTokens, p.CacheWriteCamel)
+				total := firstNonZeroInt(p.TotalTokens, p.TotalTokensCamel)
+				prompt := input + cacheRead + cacheWrite
+				if prompt == 0 && total > output {
+					prompt = total - output
+				}
+				if total == 0 {
+					total = prompt + output
+				}
+				resolved := p.ResolvedModel
+				if resolved == "" {
+					resolved = p.ServedModel
+				}
+				costPtr := p.CostUSD
+				if costPtr == nil {
+					costPtr = p.CostUSDCamel
+				}
 				result.Usage.add(Usage{
-					PromptTokens:     p.InputTokens,
-					CompletionTokens: p.OutputTokens,
-					TotalTokens:      p.TotalTokens,
-					CacheReadTokens:  p.CacheReadTokens,
-					CacheWriteTokens: p.CacheWriteTokens,
-					CostUSD:          p.CostUSD,
+					PromptTokens:     prompt,
+					CompletionTokens: output,
+					TotalTokens:      total,
+					CacheReadTokens:  cacheRead,
+					CacheWriteTokens: cacheWrite,
+					CostUSD:          costPtr,
+					ContextWindow:    firstNonZeroInt(p.ContextWindow, p.ContextWindowCamel),
+					ResolvedModel:    resolved,
 				})
 			}
-		case "tool_start", "tool_arguments", "tool_arguments_edited":
+			if len(salvaged) > 0 {
+				stopGeneration()
+				return finish()
+			}
+		case "tool_start":
 			var p struct {
-				ToolName   string          `json:"tool_name"`
-				ToolID     string          `json:"tool_id"`
-				ToolCallID string          `json:"tool_call_id"`
-				Arguments  json.RawMessage `json:"arguments"`
+				ToolName   string `json:"tool_name"`
+				ToolID     string `json:"tool_id"`
+				ToolCallID string `json:"tool_call_id"`
 			}
 			_ = json.Unmarshal(env.Payload, &p)
 			id := p.ToolID
 			if id == "" {
 				id = p.ToolCallID
 			}
-			tc := getTool(id, p.ToolName)
-			setToolArgs(tc, p.Arguments)
-			if err := emitTool(tc); err != nil {
-				res, _ := finish()
-				return res, err
+			if matchesClient(p.ToolName) {
+				if id != "" {
+					pendingNative[id] = true
+				}
+			} else if u.cfg.ShowQuickTools {
+				if name := strings.TrimSpace(p.ToolName); name != "" {
+					note := "\n[Quick: " + name + "]\n"
+					reasoning.WriteString(note)
+					if onEvent != nil {
+						if err := onEvent(StreamEvent{Type: "reasoning", Text: note}); err != nil {
+							res, _ := finish()
+							return res, err
+						}
+					}
+				}
+			}
+		case "tool_arguments", "tool_arguments_edited":
+			var p struct {
+				ToolName   string          `json:"tool_name"`
+				ToolID     string          `json:"tool_id"`
+				ToolCallID string          `json:"tool_call_id"`
+				Arguments  json.RawMessage `json:"arguments"`
+				InputDelta string          `json:"input_delta"`
+			}
+			_ = json.Unmarshal(env.Payload, &p)
+			id := p.ToolID
+			if id == "" {
+				id = p.ToolCallID
+			}
+			if id != "" {
+				delete(pendingNative, id)
+			}
+			nc := getNative(id, p.ToolName)
+			if nc != nil {
+				if len(p.Arguments) > 0 {
+					setNativeArgs(nc, p.Arguments)
+				} else if p.InputDelta != "" {
+					appendNativeArgs(nc, p.InputDelta)
+				}
+				if nc.hasArgs {
+					salvaged[nc.state.ID] = true
+				}
 			}
 		case "tool_progress":
 			var p struct {
@@ -720,19 +968,33 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				} `json:"progress"`
 			}
 			_ = json.Unmarshal(env.Payload, &p)
+			if matchesClient(p.ToolName) {
+				id := p.ToolID
+				if id == "" {
+					id = p.ToolCallID
+				}
+				delta := p.InputDelta
+				if delta == "" {
+					delta = p.Progress.InputDelta
+				}
+				appendNativeArgs(getNative(id, p.ToolName), delta)
+			}
+		case "tool_result", "tool_error":
+			var p struct {
+				ToolID     string `json:"tool_id"`
+				ToolCallID string `json:"tool_call_id"`
+			}
+			_ = json.Unmarshal(env.Payload, &p)
 			id := p.ToolID
 			if id == "" {
 				id = p.ToolCallID
 			}
-			tc := getTool(id, p.ToolName)
-			delta := p.InputDelta
-			if delta == "" {
-				delta = p.Progress.InputDelta
-			}
-			appendToolArgs(tc, delta)
-			if err := emitTool(tc); err != nil {
-				res, _ := finish()
-				return res, err
+			if id != "" && salvaged[id] {
+				if len(pendingNative) > 0 {
+					continue
+				}
+				stopGeneration()
+				return finish()
 			}
 		case "tool_call", "tool_call_update", "tool_complete":
 			var p struct {
@@ -743,6 +1005,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				Title           string          `json:"title"`
 				RawInput        json.RawMessage `json:"rawInput"`
 				RawInputSnake   json.RawMessage `json:"raw_input"`
+				Input           json.RawMessage `json:"input"`
 				Arguments       json.RawMessage `json:"arguments"`
 			}
 			_ = json.Unmarshal(env.Payload, &p)
@@ -757,29 +1020,39 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			if name == "" {
 				name = p.Title
 			}
-			tc := getTool(id, name)
-			args := p.RawInput
-			if len(args) == 0 {
-				args = p.RawInputSnake
-			}
-			if len(args) == 0 {
-				args = p.Arguments
-			}
-			setToolArgs(tc, args)
-			if err := emitTool(tc); err != nil {
-				res, _ := finish()
-				return res, err
+			if matchesClient(name) {
+				nc := getNative(id, name)
+				if nc != nil {
+					args := p.RawInput
+					if len(args) == 0 {
+						args = p.RawInputSnake
+					}
+					if len(args) == 0 {
+						args = p.Input
+					}
+					if len(args) == 0 {
+						args = p.Arguments
+					}
+					if len(args) > 0 {
+						setNativeArgs(nc, args)
+						if nc.hasArgs {
+							salvaged[nc.state.ID] = true
+						}
+					}
+				}
 			}
 		case "message_complete":
 			sawMessageComplete = true
 			var p struct {
-				ContinuationExpected bool `json:"continuation_expected"`
+				Text                 string `json:"text"`
+				ContinuationExpected bool   `json:"continuation_expected"`
 				ToolCalls            []struct {
 					ID         string          `json:"id"`
 					ToolCallID string          `json:"tool_call_id"`
 					Name       string          `json:"name"`
 					ToolName   string          `json:"tool_name"`
 					Arguments  json.RawMessage `json:"arguments"`
+					Input      json.RawMessage `json:"input"`
 					Function   struct {
 						Name      string          `json:"name"`
 						Arguments json.RawMessage `json:"arguments"`
@@ -787,6 +1060,17 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				} `json:"tool_calls"`
 			}
 			_ = json.Unmarshal(env.Payload, &p)
+			if text.Len() == 0 && p.Text != "" {
+				// Deltas may be dropped; the complete payload carries the full
+				// text. Only when no delta arrived, so nothing is double-counted.
+				text.WriteString(p.Text)
+				if onEvent != nil {
+					if err := onEvent(StreamEvent{Type: "text", Text: p.Text}); err != nil {
+						res, _ := finish()
+						return res, err
+					}
+				}
+			}
 			for _, item := range p.ToolCalls {
 				id := item.ID
 				if id == "" {
@@ -799,16 +1083,30 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				if name == "" {
 					name = item.Function.Name
 				}
-				tc := getTool(id, name)
+				if !matchesClient(name) {
+					continue
+				}
+				nc := getNative(id, name)
+				if nc == nil {
+					continue
+				}
 				args := item.Arguments
+				if len(args) == 0 {
+					args = item.Input
+				}
 				if len(args) == 0 {
 					args = item.Function.Arguments
 				}
-				setToolArgs(tc, args)
-				if err := emitTool(tc); err != nil {
-					res, _ := finish()
-					return res, err
+				if len(args) > 0 {
+					setNativeArgs(nc, args)
+					if nc.hasArgs {
+						salvaged[nc.state.ID] = true
+					}
 				}
+			}
+			if len(salvaged) > 0 {
+				stopGeneration()
+				return finish()
 			}
 			if p.ContinuationExpected {
 				turnComplete = false
@@ -820,7 +1118,11 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		case "turn_aborted":
 			res, _ := finish()
 			return res, &UpstreamError{Code: "turn_aborted", Err: errors.New("upstream turn was aborted")}
-		case "error", "session_error", "stream_error", "turn_failed":
+		case "error", "session_error", "stream_error", "turn_failed", "guardrail_blocked", "stream_truncated":
+			if len(salvaged) > 0 {
+				stopGeneration()
+				return finish()
+			}
 			res, _ := finish()
 			message := env.Message
 			if message == "" {
@@ -856,15 +1158,31 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			if terminal[env.Type] {
 				return finish()
 			}
-			if env.Type == "ping" {
-				// Best effort pong; ignore errors.
-				_ = conn.WriteControl(websocket.PongMessage, []byte("pong"), time.Now().Add(3*time.Second))
-			}
+			// ping/pong/status/keepalive/title_generated/session_list and other
+			// bookkeeping events are non-fatal noise.
 			if sawMessageComplete && env.Type == "session_list" {
 				continue
 			}
 		}
 	}
+}
+
+func firstNonZeroInt(values ...int) int {
+	for _, v := range values {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func firstNonZeroFloat(values ...float64) float64 {
+	for _, v := range values {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func deltaText(raw json.RawMessage) string {
@@ -975,25 +1293,44 @@ func fitUserMessage(payload map[string]any) error {
 	}
 	original := len(body)
 	text, _ := payload["text"].(string)
+	shrinkField := func(field, marker string, minKeep int) error {
+		value, _ := payload[field].(string)
+		if len(value) == 0 {
+			return nil
+		}
+		payload[field] = shrinkToLimitMin(value, func(s string) ([]byte, error) {
+			payload[field] = s
+			return wrap()
+		}, marker, minKeep)
+		var err error
+		body, err = wrap()
+		return err
+	}
 
 	// 1. The prompt text is the normal overflow source; trim its middle first.
 	if len(text) > 4096 {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
+		if err := shrinkField("text", textTrimMarker, 4096); err != nil {
 			return err
 		}
 	}
 
-	// 2. If metadata plus text still overflow, shrink text down to the marker.
+	// 2. Caller instructions may be the next-largest field (custom_prompt).
+	if len(body) > maxUserMessageBytes {
+		if err := shrinkField("custom_prompt", instructionsTrimMarker, 1024); err != nil {
+			return err
+		}
+	}
+
+	// 3. If metadata plus text still overflow, shrink text down to the marker.
 	if len(body) > maxUserMessageBytes && text != "" {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
+		if err := shrinkField("text", textTrimMarker, 4096); err != nil {
+			return err
+		}
+	}
+
+	// 4. Last resort: shrink the instructions alongside the text.
+	if len(body) > maxUserMessageBytes {
+		if err := shrinkField("custom_prompt", instructionsTrimMarker, 1024); err != nil {
 			return err
 		}
 	}
@@ -1005,12 +1342,19 @@ func fitUserMessage(payload map[string]any) error {
 	return nil
 }
 
-const textTrimMarker = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
+const (
+	textTrimMarker         = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
+	instructionsTrimMarker = "\n\n[instructions trimmed to fit the upstream 64 KB frame limit]\n\n"
+)
 
 // shrinkToLimit removes bytes from the middle of s until wrap(s) fits. It
 // preserves the beginning and the end, so recent context and trailing
 // authority notices survive.
 func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) string {
+	return shrinkToLimitMin(s, wrap, marker, 4096)
+}
+
+func shrinkToLimitMin(s string, wrap func(string) ([]byte, error), marker string, minKeep int) string {
 	out := s
 	for range 6 {
 		body, err := wrap(out)
@@ -1018,7 +1362,7 @@ func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) s
 			return out
 		}
 		over := len(body) - maxUserMessageBytes
-		next := shrinkMiddle(out, over, marker)
+		next := shrinkMiddleMin(out, over, marker, minKeep)
 		if next == out {
 			return out
 		}
@@ -1031,7 +1375,13 @@ func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) s
 // retained text from the head and 3/4 from the tail. Slices are adjusted to
 // UTF-8 rune boundaries so the JSON stays valid.
 func shrinkMiddle(s string, remove int, marker string) string {
-	const minKeep = 4096
+	return shrinkMiddleMin(s, remove, marker, 4096)
+}
+
+func shrinkMiddleMin(s string, remove int, marker string, minKeep int) string {
+	if minKeep <= 0 {
+		minKeep = 4096
+	}
 	target := len(s) - remove - len(marker)
 	if target < minKeep {
 		target = minKeep

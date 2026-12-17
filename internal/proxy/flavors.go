@@ -105,11 +105,15 @@ func writeFlavorError(w http.ResponseWriter, f wireFlavor, status int, code, mes
 
 // flavorUsage renders token usage per dialect.
 func flavorUsage(f wireFlavor, u Usage) map[string]any {
-	prompt := u.PromptTokens + u.CacheReadTokens + u.CacheWriteTokens
+	// PromptTokens already includes cache reads/writes (OpenAI semantics).
+	prompt := u.PromptTokens
+	if prompt == 0 {
+		prompt = u.CacheReadTokens + u.CacheWriteTokens
+	}
 	completion := u.CompletionTokens
-	total := u.TotalTokens
-	if total == 0 {
-		total = prompt + completion
+	total := prompt + completion
+	if total == 0 && u.TotalTokens > 0 {
+		total = u.TotalTokens
 	}
 	switch f {
 	case wireAnthropic:
@@ -177,7 +181,7 @@ func toolArgumentsObject(raw string) any {
 }
 
 // writeFlavorCompletion writes a non-streaming answer in the given dialect.
-func writeFlavorCompletion(w http.ResponseWriter, f wireFlavor, id string, created int64, model, text string, tools []ToolCall, finish string, u Usage) {
+func writeFlavorCompletion(w http.ResponseWriter, f wireFlavor, id string, created int64, model, text string, tools []ToolCall, finish string, u Usage, reasoning ...string) {
 	hasText := hasVisibleText(text)
 	switch f {
 	case wireAnthropic:
@@ -241,6 +245,9 @@ func writeFlavorCompletion(w http.ResponseWriter, f wireFlavor, id string, creat
 		}
 		if len(tools) > 0 {
 			message["tool_calls"] = tools
+		}
+		if len(reasoning) > 0 && strings.TrimSpace(reasoning[0]) != "" {
+			message["reasoning_content"] = reasoning[0]
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id":      id,
@@ -504,6 +511,26 @@ func (s *streamWriter) textDelta(text string) {
 	}
 }
 
+// reasoningDelta streams upstream thinking_content as an OpenAI chat
+// reasoning_content delta. Other dialects keep reasoning internal.
+func (s *streamWriter) reasoningDelta(text string) {
+	if s.flavor != wireChat || text == "" {
+		return
+	}
+	s.ensureStarted()
+	s.data(map[string]any{
+		"id":      s.id,
+		"object":  "chat.completion.chunk",
+		"created": s.created,
+		"model":   s.model,
+		"choices": []map[string]any{{
+			"index":         0,
+			"delta":         map[string]any{"reasoning_content": text},
+			"finish_reason": nil,
+		}},
+	})
+}
+
 // closeTextBlock ends the open Anthropic text block, if any.
 func (s *streamWriter) closeTextBlock() {
 	if s.flavor != wireAnthropic || !s.textOpen {
@@ -550,7 +577,8 @@ func (s *streamWriter) toolCalls(tools []ToolCall) {
 		return
 	}
 	s.ensureStarted()
-	s.tools = tools
+	base := len(s.tools)
+	s.tools = append(s.tools, tools...)
 	switch s.flavor {
 	case wireAnthropic:
 		s.closeTextBlock()
@@ -584,7 +612,7 @@ func (s *streamWriter) toolCalls(tools []ToolCall) {
 	case wireResponses:
 		s.closeMessageItem()
 		for i, tc := range tools {
-			itemID := fmt.Sprintf("fc_%d_%s", i, strings.TrimPrefix(s.id, "resp_"))
+			itemID := fmt.Sprintf("fc_%d_%s", base+i, strings.TrimPrefix(s.id, "resp_"))
 			index := s.outputIndex
 			s.outputIndex++
 			arguments := strings.TrimSpace(tc.Function.Arguments)
@@ -631,7 +659,7 @@ func (s *streamWriter) toolCalls(tools []ToolCall) {
 				"choices": []map[string]any{{
 					"index": 0,
 					"delta": map[string]any{"tool_calls": []map[string]any{{
-						"index": i,
+						"index": base + i,
 						"id":    tc.ID,
 						"type":  "function",
 						"function": map[string]any{

@@ -21,6 +21,7 @@ type Session struct {
 	Surface          string
 	OutpostID        string
 	WorkingSessionID string
+	Channel          string
 	// Proxy is the outbound proxy for this account; nil connects directly.
 	Proxy *url.URL
 }
@@ -38,6 +39,22 @@ func SessionFromAccount(a *store.Account, cfg *config.Config) *Session {
 	if surface == "" {
 		surface = "QUICK_WORK_DESKTOP_WINDOWS"
 	}
+	outpost := strings.TrimSpace(cfg.OutpostID)
+	if outpost == "" && cfg.StableDeviceID {
+		outpost = strings.TrimSpace(a.DeviceID)
+	}
+	working := strings.TrimSpace(cfg.WorkingSessionID)
+	if working == "" {
+		// The desktop opens each WebSocket with its own working session id.
+		working = uuid()
+	}
+	channel := strings.ToLower(strings.TrimSpace(a.BuildStage))
+	if channel == "" {
+		channel = strings.ToLower(strings.TrimSpace(cfg.OAuth.BuildStage))
+	}
+	if channel == "" {
+		channel = "prod"
+	}
 	return &Session{
 		JWT:              a.JWT(),
 		WSHost:           a.WSHost,
@@ -46,8 +63,9 @@ func SessionFromAccount(a *store.Account, cfg *config.Config) *Session {
 		Provider:         a.Provider,
 		ActorARN:         a.ActorARN,
 		Surface:          surface,
-		OutpostID:        cfg.OutpostID,
-		WorkingSessionID: cfg.WorkingSessionID,
+		OutpostID:        outpost,
+		WorkingSessionID: working,
+		Channel:          channel,
 	}
 }
 

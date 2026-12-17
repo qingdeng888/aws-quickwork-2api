@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,10 +27,10 @@ const (
 	attachmentPromptSuffix  = ".txt"
 	attachmentMimeType      = "text/plain"
 	attachmentMinPromptSize = 8 * 1024
-	// The desktop client polls the DLP verdict every 1.5 s for up to 60
-	// attempts (90 s); match that budget so larger files are not cut short.
+	// The reference plugin polls the DLP verdict every 1.5 s for up to 40
+	// attempts (60 s); a verdict is only usable when policyAction is ALLOW.
 	attachmentPollInterval = 1500 * time.Millisecond
-	attachmentPollAttempts = 60
+	attachmentPollAttempts = 40
 )
 
 // attachmentError marks a failure in the out-of-band path that should fall
@@ -50,10 +52,11 @@ func attachmentClient(ctx context.Context) *http.Client {
 
 // attachmentRef is the metadata referenced from user_message.payload.attachments.
 type attachmentRef struct {
-	ID   string
-	Path string
-	Name string
-	Size int
+	ID     string
+	Path   string
+	Name   string
+	Size   int
+	SHA256 string
 }
 
 // attachmentPromptName returns a per-message file name so a later upload in the
@@ -95,7 +98,8 @@ func shouldAttachPrompt(promptSize int) bool {
 // uploadPromptAttachment performs the three-step out-of-band upload. It
 // returns the server-side path and attachment id that go on the user_message.
 func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name string, data []byte) (attachmentRef, error) {
-	ref := attachmentRef{Name: name, Size: len(data)}
+	sum := sha256.Sum256(data)
+	ref := attachmentRef{Name: name, Size: len(data), SHA256: hex.EncodeToString(sum[:])}
 	if sess == nil {
 		return ref, attachErr("attachment upload: no session")
 	}
@@ -163,7 +167,7 @@ func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name s
 
 	// 3. Bind the attachment to the conversation workspace. Without this path
 	// the model cannot see the file.
-	path, err := deliverAttachment(ctx, base, token, threadID, ref.ID)
+	path, err := deliverAttachment(ctx, base, token, threadID, ref.ID, sess.OutpostID, sess.WorkingSessionID)
 	if err != nil {
 		return ref, err
 	}
@@ -208,35 +212,45 @@ func waitAttachmentDLP(ctx context.Context, base, token, attachmentID string) er
 		status := strings.ToUpper(strings.TrimSpace(out.DLPJobStatus))
 		action := strings.ToUpper(strings.TrimSpace(out.PolicyAction))
 		switch action {
-		case "ALLOW":
-			return nil
 		case "BLOCK", "DENY", "REJECT", "WARN":
 			return attachErr("attachment blocked by DLP (%s)", action)
 		}
 		switch status {
-		case "SKIPPED", "NOT_APPLICABLE", "DISABLED":
+		case "COMPLETED", "SKIPPED", "NOT_APPLICABLE":
+			if action != "ALLOW" {
+				return attachErr("attachment DLP policy %s did not allow the file", action)
+			}
 			return nil
 		case "FAILED", "ERROR":
 			return attachErr("attachment DLP scan failed (%s)", status)
-		case "COMPLETED":
-			// The job finished without an explicit allow verdict.
-			return attachErr("attachment DLP completed without an allow verdict")
 		}
 	}
 	return attachErr("attachment DLP scan did not settle")
 }
 
-func deliverAttachment(ctx context.Context, base, token, threadID, attachmentID string) (string, error) {
+func deliverAttachment(ctx context.Context, base, token, threadID, attachmentID, outpostID, workingSessionID string) (string, error) {
 	// The envelope's body is the already-decoded JSON document: the DataPlane
 	// deserializes invokeAgent verbatim (buildInvokeAgentEnvelope in the desktop
 	// main process parses the renderer's body string before sending it).
+	invoke := map[string]any{
+		"path":        "files/upload/" + url.PathEscape(threadID),
+		"queryParams": map[string]any{"_method": "POST"},
+		"body":        map[string]any{"attachmentId": attachmentID},
+	}
+	// The desktop stamps the same device fingerprint as the chat WebSocket on
+	// attachment delivery. outpostId must be a non-empty UUID for the server
+	// validation; fall back to a random one like the official client does.
+	if strings.TrimSpace(outpostID) == "" {
+		outpostID = uuid()
+	}
+	invoke["outpostId"] = outpostID
+	if strings.TrimSpace(workingSessionID) == "" {
+		workingSessionID = uuid()
+	}
+	invoke["workingSessionId"] = workingSessionID
 	event := map[string]any{
 		"eventType": "invokeAgent",
-		"eventBody": map[string]any{"invokeAgent": map[string]any{
-			"path":        "files/upload/" + url.PathEscape(threadID),
-			"queryParams": map[string]any{"_method": "POST"},
-			"body":        map[string]any{"attachmentId": attachmentID},
-		}},
+		"eventBody": map[string]any{"invokeAgent": invoke},
 	}
 	raw, err := json.Marshal(event)
 	if err != nil {
@@ -286,8 +300,9 @@ func tenantBase(raw string) (string, error) {
 func setAttachmentHeaders(req *http.Request, token string) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	// The DataPlane routes are browser-facing; the desktop app always sends
-	// this Origin.
+	// this Origin and a per-request internal trace id.
 	req.Header.Set("Origin", "https://quick.aws.com")
+	req.Header.Set("x-amzn-qs-internal-trace-id", uuid())
 }
 
 func firstPath(path string, files []pathEntry) string {

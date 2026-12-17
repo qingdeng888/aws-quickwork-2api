@@ -40,24 +40,29 @@ type webuiForm struct {
 // and upstream handshake details stay read-only so a save cannot move the
 // SQLite file or break the WebSocket handshake by accident.
 type configForm struct {
-	Addr           string    `json:"addr"`
-	APIKeys        []string  `json:"api_keys"`
-	Models         []string  `json:"models"`
-	DefaultModel   string    `json:"default_model"`
-	RequestTimeout string    `json:"request_timeout"`
-	RefreshBefore  string    `json:"refresh_before"`
-	MaxAttempts    int       `json:"max_attempts"`
-	AppVersion     string    `json:"app_version"`
-	Surface        string    `json:"surface"`
-	Timezone       string    `json:"timezone"`
-	Locale         string    `json:"locale"`
-	ThinkingEffort string    `json:"thinking_effort"`
-	ChatAgentID    string    `json:"chat_agent_id"`
-	KeepSessions   bool      `json:"keep_sessions"`
-	SessionReuse   bool      `json:"session_reuse"`
-	SessionTTL     string    `json:"session_ttl"`
-	OAuth          oauthForm `json:"oauth"`
-	WebUI          webuiForm `json:"webui"`
+	Addr                  string    `json:"addr"`
+	APIKeys               []string  `json:"api_keys"`
+	Models                []string  `json:"models"`
+	DefaultModel          string    `json:"default_model"`
+	RequestTimeout        string    `json:"request_timeout"`
+	RefreshBefore         string    `json:"refresh_before"`
+	MaxAttempts           int       `json:"max_attempts"`
+	AppVersion            string    `json:"app_version"`
+	Surface               string    `json:"surface"`
+	StableDeviceID        bool      `json:"stable_device_id"`
+	Timezone              string    `json:"timezone"`
+	Locale                string    `json:"locale"`
+	ThinkingEffort        string    `json:"thinking_effort"`
+	ChatAgentID           string    `json:"chat_agent_id"`
+	ToolConvention        string    `json:"tool_convention"`
+	ToolSpecReanchorTurns int       `json:"tool_spec_reanchor_turns"`
+	ShowQuickTools        bool      `json:"show_quick_tools"`
+	InstructionChannel    string    `json:"instruction_channel"`
+	KeepSessions          bool      `json:"keep_sessions"`
+	SessionReuse          bool      `json:"session_reuse"`
+	SessionTTL            string    `json:"session_ttl"`
+	OAuth                 oauthForm `json:"oauth"`
+	WebUI                 webuiForm `json:"webui"`
 }
 
 type configResponse struct {
@@ -70,22 +75,27 @@ type configResponse struct {
 
 func formFromConfig(cfg *config.Config) configForm {
 	form := configForm{
-		Addr:           cfg.Addr,
-		APIKeys:        append([]string{}, cfg.APIKeys...),
-		Models:         append([]string{}, cfg.Models...),
-		DefaultModel:   cfg.DefaultModel,
-		RequestTimeout: humanDuration(cfg.RequestTimeout),
-		RefreshBefore:  humanDuration(cfg.RefreshBefore),
-		MaxAttempts:    cfg.MaxAttempts,
-		AppVersion:     cfg.AppVersion,
-		Surface:        cfg.Surface,
-		Timezone:       cfg.Timezone,
-		Locale:         cfg.Locale,
-		ThinkingEffort: cfg.ThinkingEffort,
-		ChatAgentID:    cfg.ChatAgentID,
-		KeepSessions:   cfg.KeepSessions,
-		SessionReuse:   cfg.SessionReuse,
-		SessionTTL:     humanDuration(cfg.SessionTTL),
+		Addr:                  cfg.Addr,
+		APIKeys:               append([]string{}, cfg.APIKeys...),
+		Models:                append([]string{}, cfg.Models...),
+		DefaultModel:          cfg.DefaultModel,
+		RequestTimeout:        humanDuration(cfg.RequestTimeout),
+		RefreshBefore:         humanDuration(cfg.RefreshBefore),
+		MaxAttempts:           cfg.MaxAttempts,
+		AppVersion:            cfg.AppVersion,
+		Surface:               cfg.Surface,
+		StableDeviceID:        cfg.StableDeviceID,
+		Timezone:              cfg.Timezone,
+		Locale:                cfg.Locale,
+		ThinkingEffort:        cfg.ThinkingEffort,
+		ChatAgentID:           cfg.ChatAgentID,
+		ToolConvention:        cfg.ToolConvention,
+		ToolSpecReanchorTurns: cfg.ToolSpecReanchorTurns,
+		ShowQuickTools:        cfg.ShowQuickTools,
+		InstructionChannel:    cfg.InstructionChannel,
+		KeepSessions:          cfg.KeepSessions,
+		SessionReuse:          cfg.SessionReuse,
+		SessionTTL:            humanDuration(cfg.SessionTTL),
 		OAuth: oauthForm{
 			Provider:     cfg.OAuth.Provider,
 			BuildStage:   cfg.OAuth.BuildStage,
@@ -190,22 +200,27 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	for key, value := range map[string]any{
-		"addr":            form.Addr,
-		"api_keys":        form.APIKeys,
-		"models":          form.Models,
-		"default_model":   form.DefaultModel,
-		"request_timeout": form.RequestTimeout,
-		"refresh_before":  form.RefreshBefore,
-		"max_attempts":    form.MaxAttempts,
-		"app_version":     form.AppVersion,
-		"surface":         form.Surface,
-		"timezone":        form.Timezone,
-		"locale":          form.Locale,
-		"thinking_effort": form.ThinkingEffort,
-		"chat_agent_id":   form.ChatAgentID,
-		"keep_sessions":   form.KeepSessions,
-		"session_reuse":   form.SessionReuse,
-		"session_ttl":     form.SessionTTL,
+		"addr":                     form.Addr,
+		"api_keys":                 form.APIKeys,
+		"models":                   form.Models,
+		"default_model":            form.DefaultModel,
+		"request_timeout":          form.RequestTimeout,
+		"refresh_before":           form.RefreshBefore,
+		"max_attempts":             form.MaxAttempts,
+		"app_version":              form.AppVersion,
+		"surface":                  form.Surface,
+		"stable_device_id":         form.StableDeviceID,
+		"timezone":                 form.Timezone,
+		"locale":                   form.Locale,
+		"thinking_effort":          form.ThinkingEffort,
+		"chat_agent_id":            form.ChatAgentID,
+		"tool_convention":          form.ToolConvention,
+		"tool_spec_reanchor_turns": form.ToolSpecReanchorTurns,
+		"show_quick_tools":         form.ShowQuickTools,
+		"instruction_channel":      form.InstructionChannel,
+		"keep_sessions":            form.KeepSessions,
+		"session_reuse":            form.SessionReuse,
+		"session_ttl":              form.SessionTTL,
 	} {
 		if err := apply(key, value); err != nil {
 			writeError(w, http.StatusInternalServerError, "config_error", err.Error())
@@ -366,10 +381,31 @@ func normalizeForm(input configForm) (configForm, error) {
 	}
 	form.OAuth.Region = strings.TrimSpace(form.OAuth.Region)
 	switch strings.ToLower(strings.TrimSpace(form.ThinkingEffort)) {
-	case "", "off", "low", "medium", "high":
+	case "", "off", "low", "medium", "high", "max":
 		form.ThinkingEffort = strings.ToLower(strings.TrimSpace(form.ThinkingEffort))
 	default:
-		return form, errors.New("thinking_effort must be empty, off, low, medium or high")
+		return form, errors.New("thinking_effort must be empty, off, low, medium, high or max")
+	}
+	form.ToolConvention = strings.ToLower(strings.TrimSpace(form.ToolConvention))
+	if form.ToolConvention == "" {
+		form.ToolConvention = "json"
+	}
+	switch form.ToolConvention {
+	case "json", "tag":
+	default:
+		return form, errors.New("tool_convention must be json or tag")
+	}
+	if form.ToolSpecReanchorTurns < 0 || form.ToolSpecReanchorTurns > 100 {
+		return form, errors.New("tool_spec_reanchor_turns must be between 0 and 100")
+	}
+	form.InstructionChannel = strings.ToLower(strings.TrimSpace(form.InstructionChannel))
+	if form.InstructionChannel == "" {
+		form.InstructionChannel = "custom_prompt"
+	}
+	switch form.InstructionChannel {
+	case "custom_prompt", "user_text":
+	default:
+		return form, errors.New("instruction_channel must be custom_prompt or user_text")
 	}
 	form.Timezone = strings.TrimSpace(form.Timezone)
 	if form.Timezone == "" {
@@ -514,10 +550,15 @@ func diffConfig(fileCfg, running *config.Config) []string {
 	add(fileCfg.MaxAttempts != running.MaxAttempts, "max_attempts")
 	add(fileCfg.AppVersion != running.AppVersion, "app_version")
 	add(fileCfg.Surface != running.Surface, "surface")
+	add(fileCfg.StableDeviceID != running.StableDeviceID, "stable_device_id")
 	add(fileCfg.Timezone != running.Timezone, "timezone")
 	add(fileCfg.Locale != running.Locale, "locale")
 	add(fileCfg.ThinkingEffort != running.ThinkingEffort, "thinking_effort")
 	add(fileCfg.ChatAgentID != running.ChatAgentID, "chat_agent_id")
+	add(fileCfg.ToolConvention != running.ToolConvention, "tool_convention")
+	add(fileCfg.ToolSpecReanchorTurns != running.ToolSpecReanchorTurns, "tool_spec_reanchor_turns")
+	add(fileCfg.ShowQuickTools != running.ShowQuickTools, "show_quick_tools")
+	add(fileCfg.InstructionChannel != running.InstructionChannel, "instruction_channel")
 	add(fileCfg.KeepSessions != running.KeepSessions, "keep_sessions")
 	add(fileCfg.SessionReuse != running.SessionReuse, "session_reuse")
 	add(fileCfg.SessionTTL != running.SessionTTL, "session_ttl")

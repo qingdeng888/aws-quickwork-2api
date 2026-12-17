@@ -49,6 +49,13 @@ func newFakeUpstream(t *testing.T, parts ...string) *fakeUpstream {
 			if err != nil {
 				return
 			}
+			if inner, ok := clientFrame(data); ok && strings.Contains(inner, `"session_connect"`) {
+				ack, _ := json.Marshal(map[string]any{"type": "session_established", "payload": map[string]any{}})
+				if err := conn.WriteMessage(websocket.TextMessage, ack); err != nil {
+					return
+				}
+				continue
+			}
 			if !isUserMessageFrame(data) {
 				continue
 			}
@@ -482,7 +489,7 @@ func TestE2EAssistantHistoryWithToolResults(t *testing.T) {
 	}
 	select {
 	case got := <-upstream.got:
-		for _, want := range []string{"read a.txt", "reading", "tool", "hi"} {
+		for _, want := range []string{"read a.txt", "need_tool", "Local CLI output for read", "hi"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("relayed prompt missing %q:\n%s", want, got)
 			}
