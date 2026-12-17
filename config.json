@@ -24,6 +24,7 @@
   "tool_convention": "json",
   "tool_spec_reanchor_turns": 6,
   "show_quick_tools": true,
+  "instruction_channel": "custom_prompt",
   "keep_sessions": false,
   "session_reuse": true,
   "session_ttl": "30m",

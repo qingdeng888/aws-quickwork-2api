@@ -146,28 +146,29 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fullPrompt, err := formatPrompt(req.Messages)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
 	model := s.mapModel(req.Model)
 	bridge := newToolBridge(&req, s.cfg.ToolConvention)
 	callerHasInstructions := hasCallerInstructions(req.Messages)
 	// baseInstructions identifies the conversation and stays stable when the
-	// tool list changes mid-thread; toolPrompt is per-turn and is not part of
-	// the reuse identity.
+	// tool list changes mid-thread; toolPrompt and calling notes are per-turn
+	// and are not part of the reuse identity.
 	baseInstructions := ""
 	if callerHasInstructions {
 		baseInstructions = systemPrompt(req.Messages)
 	} else if bridge.Active {
 		baseInstructions = upstreamPromptOverride
 	}
-	instructionsFor := func(toolPrompt string) string {
+	legacyInstructionsFor := func(toolPrompt string) string {
 		if !callerHasInstructions && toolPrompt == "" {
 			return ""
 		}
 		return systemPrompt(req.Messages, toolPrompt)
+	}
+
+	fullPrompt, err := formatPromptForBridge(&req, bridge, req.Messages)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
 	}
 
 	conv := s.sessions.acquire(conversationKey(r, &req, baseInstructions))
@@ -178,7 +179,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	var deltaMessages []Message
 	if s.cfg.SessionReuse && conv.systemPrompt == baseInstructions {
 		if delta, ok := conv.delta(req.Messages); ok {
-			if deltaPrompt, err := formatPrompt(delta); err == nil && hasVisibleText(deltaPrompt) {
+			if deltaPrompt, err := formatPromptForBridge(&req, bridge, delta); err == nil && hasVisibleText(deltaPrompt) {
 				promptText = deltaPrompt
 				deltaMessages = delta
 				resume = true
@@ -187,73 +188,113 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	deltaHadToolResults := false
 	for _, m := range deltaMessages {
-		role := strings.ToLower(strings.TrimSpace(m.Role))
-		if role == "tool" || role == "function" {
+		switch canonMessageRole(m.Role) {
+		case "tool", "function":
 			deltaHadToolResults = true
 		}
 	}
-
-	// Tool preamble for this turn. A fresh thread gets the full spec; a
-	// reused thread gets only added tools plus a short reminder, with a
-	// periodic/reactive re-anchor to stop smaller models drifting to plain
-	// text as the spec scrolls out of context.
-	toolPrompt := ""
-	fullSpecSent := false
-	if bridge.Active {
-		reanchorAt := s.cfg.ToolSpecReanchorTurns
-		if !resume || conv.toolNames == nil {
-			toolPrompt = bridge.Prompt()
-			fullSpecSent = true
-		} else {
-			var added []toolDefinition
-			for _, d := range bridge.Definitions {
-				if !conv.toolNames[d.Name] {
-					added = append(added, d)
-				}
-			}
-			reanchor := reanchorAt > 0 && conv.specTurns+1 >= reanchorAt
-			if reanchor {
-				toolPrompt = bridge.Prompt()
-				fullSpecSent = true
-			} else {
-				if len(added) > 0 {
-					toolPrompt = bridge.PromptFor(added)
-				}
-				if reminder := bridge.ReminderPrompt(); reminder != "" {
-					if toolPrompt != "" {
-						toolPrompt += "\n\n"
-					}
-					toolPrompt += reminder
-				}
-			}
-		}
-	}
 	if resume {
-		if prefix := conv.correctionPrefix(bridge.Convention); prefix != "" {
+		if prefix := conv.correctionPrefix(bridge.Convention, bridge); prefix != "" {
 			promptText = prefix + promptText
 		}
 	}
-	instructions := instructionsFor(toolPrompt)
-	effort := effortForRequest(r.Header.Get("X-Magpie-Effort"), &req, s.cfg.ThinkingEffort)
 
+	// Reference behavior:
+	// - JSON convention: the full honest-JSON prompt rides custom_prompt on
+	//   every turn so tool schemas never scroll out of context.
+	// - Tag convention: the full preamble rides the first turn / re-anchor;
+	//   reused threads carry only newly added tools plus a short reminder, and
+	//   the preamble stays in the user text.
+	// - Legacy instruction_channel=user_text keeps the old user-text framing.
+	selectToolPrompt := func(resumeNow bool) (string, bool) {
+		if !bridge.Active {
+			return "", false
+		}
+		if bridge.Convention == "json" {
+			return bridge.Prompt(), true
+		}
+		if !resumeNow || conv.toolNames == nil || (conv.toolConvention != "" && conv.toolConvention != "tag") {
+			return bridge.Prompt(), true
+		}
+		reanchorAt := s.cfg.ToolSpecReanchorTurns
+		if reanchorAt > 0 && conv.specTurns+1 >= reanchorAt {
+			return bridge.Prompt(), true
+		}
+		var added []toolDefinition
+		for _, d := range bridge.Definitions {
+			if !conv.toolNames[d.Name] {
+				added = append(added, d)
+			}
+		}
+		prompt := ""
+		if len(added) > 0 {
+			prompt = bridge.PromptFor(added)
+		}
+		if reminder := bridge.ReminderPrompt(); reminder != "" {
+			prompt = joinNonEmpty(prompt, reminder)
+		}
+		return prompt, false
+	}
+
+	useCustomPrompt := strings.EqualFold(strings.TrimSpace(s.cfg.InstructionChannel), "custom_prompt")
+	notes := buildCallingNotes(bridge)
+	hints := extractContextHints(baseInstructions)
+	prefs := extractReminderInstructions(req.Messages)
+	prefsBlock := ""
+	if strings.TrimSpace(prefs) != "" {
+		prefsBlock = "User's personal instructions:\n" + prefs
+	}
+
+	// buildTurn assembles the per-turn wire fields. It returns:
+	// toolPrompt, fullSpecSent, textPrefix (custom tag mode), instructions,
+	// and whether the short system_prompt label should be set.
+	buildTurn := func(resumeNow bool, transcript string) (string, bool, string, string, bool) {
+		toolPrompt, fullSpec := selectToolPrompt(resumeNow)
+		if !useCustomPrompt {
+			return toolPrompt, fullSpec, "", legacyInstructionsFor(toolPrompt), false
+		}
+		callerBlock := baseInstructions
+		switch {
+		case bridge.Active && bridge.Convention == "json":
+			instructions := joinNonEmpty(notes, hints, toolPrompt, callerBlock, prefsBlock)
+			setSystem := strings.TrimSpace(callerBlock) != "" || strings.TrimSpace(toolPrompt) != ""
+			return toolPrompt, fullSpec, "", instructions, setSystem
+		case bridge.Active:
+			instructions := joinNonEmpty(notes, callerBlock, prefsBlock)
+			setSystem := strings.TrimSpace(callerBlock) != ""
+			return toolPrompt, fullSpec, toolPrompt, instructions, setSystem
+		default:
+			instructions := joinNonEmpty(notes, callerBlock, prefsBlock)
+			setSystem := strings.TrimSpace(callerBlock) != ""
+			return toolPrompt, fullSpec, "", instructions, setSystem
+		}
+	}
+
+	toolPrompt, fullSpecSent, textPrefix, instructionText, setSystemPrompt := buildTurn(resume, promptText)
+	in := ChatInput{
+		Prompt:          promptText,
+		TextPrefix:      textPrefix,
+		UseCustomPrompt: useCustomPrompt,
+		SetSystemPrompt: setSystemPrompt,
+		Model:           model,
+		ThreadID:        strings.TrimSpace(r.Header.Get("X-Thread-Id")),
+		Title:           titleFor(lastUserText(req.Messages)),
+		SystemPrompt:    instructionText,
+		ChatAgentID:     s.cfg.ChatAgentID,
+		ThinkingEffort:  effortForRequest(r.Header.Get("X-Magpie-Effort"), &req, s.cfg.ThinkingEffort),
+		CreateSession:   true,
+		DeleteSession:   !s.cfg.SessionReuse && !s.cfg.KeepSessions,
+	}
+	if bridge.Active {
+		in.ClientTools = bridge.ClientToolNames()
+	}
+	_ = toolPrompt
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout.Duration())
 	defer cancel()
 
-	threadID := strings.TrimSpace(r.Header.Get("X-Thread-Id"))
+	threadID := in.ThreadID
 	id := "chatcmpl-" + strings.ReplaceAll(uuid(), "-", "")
 	created := time.Now().Unix()
-	in := ChatInput{
-		Prompt:         promptText,
-		Model:          model,
-		ThreadID:       threadID,
-		Title:          titleFor(lastUserText(req.Messages)),
-		SystemPrompt:   instructions,
-		ChatAgentID:    s.cfg.ChatAgentID,
-		ThinkingEffort: effort,
-		ClientTools:    bridge.ClientToolNames(),
-		CreateSession:  true,
-		DeleteSession:  !s.cfg.SessionReuse && !s.cfg.KeepSessions,
-	}
 	if resume {
 		in.ThreadID = conv.threadID
 		in.CreateSession = false
@@ -266,14 +307,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		resume = false
 		in.ThreadID = ""
 		in.CreateSession = true
+		promptText = fullPrompt
+		_, fs, prefix, inst, setSystem := buildTurn(false, fullPrompt)
+		fullSpecSent = fs
 		in.Prompt = fullPrompt
-		fullSpecSent = false
-		toolPrompt = ""
-		if bridge.Active {
-			toolPrompt = bridge.Prompt()
-			fullSpecSent = true
-		}
-		in.SystemPrompt = instructionsFor(toolPrompt)
+		in.TextPrefix = prefix
+		in.SystemPrompt = inst
+		in.SetSystemPrompt = setSystem
 	}
 
 	startedAt := time.Now()
@@ -288,7 +328,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		requestedModel = "(default)"
 	}
 	log.Printf("chat %s start model=%s upstream_model=%s stream=%t messages=%d prompt_chars=%d system_chars=%d reuse=%t thread=%q",
-		id, requestedModel, model, req.Stream, len(req.Messages), len(promptText), len(instructions), resume, in.ThreadID)
+		id, requestedModel, model, req.Stream, len(req.Messages), len(promptText), len(in.SystemPrompt), resume, in.ThreadID)
 
 	selectAccount := func(attempt int) (*store.Account, error) {
 		if resume && attempt == 1 && conv.accountID != 0 {
@@ -465,6 +505,38 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	var res ChatResult
 	var lastErr error
+	var stripper *sourcesStripper
+	var parser *streamingToolParser
+	var streamedReplies []ToolCallReply
+	var streamedArgErrors []string
+	var streamedText strings.Builder
+	var streamedDropped, streamedDroppedName string
+	emitToolCallChunk := func(idx int, tc ToolCallReply) {
+		writeChunk(map[string]any{"tool_calls": []map[string]any{{
+			"index": idx,
+			"id":    tc.ID,
+			"type":  "function",
+			"function": map[string]any{
+				"name":      tc.Name,
+				"arguments": tc.Arguments,
+			},
+		}}}, nil)
+	}
+	acceptStreamCalls := func(calls []parsedToolCall) {
+		for _, call := range calls {
+			reply, errs, ok := bridge.prepareParsedCall(call)
+			streamedArgErrors = append(streamedArgErrors, errs...)
+			if !ok {
+				continue
+			}
+			if !bridge.Parallel && len(streamedReplies) >= 1 {
+				break
+			}
+			streamedReplies = append(streamedReplies, reply)
+			emitToolCallChunk(len(streamedReplies)-1, reply)
+		}
+	}
+
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attempts = attempt
 		acct, err := selectAccount(attempt)
@@ -483,6 +555,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		log.Printf("chat %s attempt=%d/%d account=%s", id, attempt, maxAttempts, accountLogLabel(acct))
+		stripper = newSourcesStripper()
+		if bridge.Active {
+			parser = newStreamingToolParser(bridge)
+			streamedReplies = nil
+			streamedArgErrors = nil
+			streamedText.Reset()
+			streamedDropped, streamedDroppedName = "", ""
+		} else {
+			parser = nil
+		}
 		res, err = s.upstream.Chat(ctx, sess, in, func(ev StreamEvent) error {
 			switch ev.Type {
 			case "reasoning":
@@ -495,11 +577,29 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 					return nil
 				}
 				if bridge.Active {
-					// With client tools the text is buffered until the turn
-					// ends so tool markers can be parsed out before streaming.
+					if parser == nil {
+						parser = newStreamingToolParser(bridge)
+					}
+					pr := parser.Push(ev.Text)
+					if pr.Text != "" {
+						visible := stripper.Push(pr.Text)
+						if visible != "" {
+							streamedText.WriteString(visible)
+							writeChunk(map[string]any{"content": visible}, nil)
+						}
+					}
+					if len(pr.Calls) > 0 {
+						acceptStreamCalls(pr.Calls)
+					}
 					return nil
 				}
-				writeChunk(map[string]any{"content": ev.Text}, nil)
+				visible := ev.Text
+				if stripper != nil {
+					visible = stripper.Push(ev.Text)
+				}
+				if visible != "" {
+					writeChunk(map[string]any{"content": visible}, nil)
+				}
 			}
 			return nil
 		})
@@ -549,7 +649,75 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return
 	}
-	tr := resolveToolTurn(bridge, res)
+
+	var tr toolTurnResult
+	if bridge.Active {
+		finishTurn := func(r streamParseResult) {
+			if r.Text != "" {
+				visible := stripper.Push(r.Text)
+				if visible != "" {
+					streamedText.WriteString(visible)
+					writeChunk(map[string]any{"content": visible}, nil)
+				}
+			}
+			if len(r.Calls) > 0 {
+				acceptStreamCalls(r.Calls)
+			}
+			if r.Dropped != "" && streamedDropped == "" {
+				streamedDropped, streamedDroppedName = r.Dropped, r.DroppedName
+			}
+		}
+		if parser != nil {
+			finishTurn(parser.End())
+		}
+		if tail := stripper.End(); tail != "" {
+			streamedText.WriteString(tail)
+			writeChunk(map[string]any{"content": tail}, nil)
+		}
+		nativeUsed := false
+		if len(streamedReplies) == 0 {
+			nativeReplies := bridge.repliesFromNative(res.ToolCalls)
+			for _, reply := range nativeReplies {
+				if !bridge.Parallel && len(streamedReplies) >= 1 {
+					break
+				}
+				streamedReplies = append(streamedReplies, reply)
+				emitToolCallChunk(len(streamedReplies)-1, reply)
+			}
+			nativeUsed = len(streamedReplies) > 0
+		}
+		if streamedDropped != "" && len(streamedReplies) == 0 && !hasVisibleText(streamedText.String()) {
+			reply := ToolCallReply{
+				ID:   "call_" + strings.ReplaceAll(uuid(), "-", ""),
+				Name: invalidToolCallName,
+				Arguments: argsJSONString(map[string]any{
+					"tool":   streamedDroppedName,
+					"reason": streamedDropped,
+				}),
+			}
+			streamedReplies = append(streamedReplies, reply)
+			emitToolCallChunk(len(streamedReplies)-1, reply)
+		}
+		if len(streamedArgErrors) > 3 {
+			streamedArgErrors = streamedArgErrors[:3]
+		}
+		tr = toolTurnResult{
+			OutText:     streamedText.String(),
+			OutTools:    replyToolCalls(streamedReplies),
+			Replies:     append([]ToolCallReply(nil), streamedReplies...),
+			ArgErrors:   append([]string(nil), streamedArgErrors...),
+			Dropped:     streamedDropped,
+			DroppedName: streamedDroppedName,
+			NativeUsed:  nativeUsed,
+		}
+	} else {
+		if stripper != nil {
+			if tail := stripper.End(); tail != "" {
+				writeChunk(map[string]any{"content": tail}, nil)
+			}
+		}
+		tr = resolveToolTurn(bridge, res)
+	}
 	if !hasVisibleText(tr.OutText) && len(tr.OutTools) == 0 {
 		conv.reset()
 		errEmpty := fmt.Errorf("upstream returned no visible text or tool calls (completion_tokens=%d)", res.Usage.CompletionTokens)
@@ -563,20 +731,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	finish := "stop"
 	if len(tr.OutTools) > 0 {
 		finish = "tool_calls"
-	}
-	if bridge.Active && hasVisibleText(tr.OutText) {
-		writeChunk(map[string]any{"content": tr.OutText}, nil)
-	}
-	for i, tc := range tr.OutTools {
-		writeChunk(map[string]any{"tool_calls": []map[string]any{{
-			"index": i,
-			"id":    tc.ID,
-			"type":  "function",
-			"function": map[string]any{
-				"name":      tc.Function.Name,
-				"arguments": tc.Function.Arguments,
-			},
-		}}}, nil)
 	}
 	writeChunk(map[string]any{}, finish)
 	s.logChatDone(req.Stream, id, startedAt, in, usedAccount, attempts, "ok", finish, res.Usage, len(tr.OutTools), nil)
@@ -613,6 +767,7 @@ func (s *Server) commitConversation(conv *conversation, msgs []Message, res Chat
 			known[d.Name] = true
 		}
 		conv.toolNames = known
+		conv.toolConvention = bridge.Convention
 		if fullSpecSent {
 			conv.specTurns = 0
 		} else {

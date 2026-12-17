@@ -45,7 +45,7 @@ const (
 	genericToolCallClose = "</tool_call>"
 	functionCallOpen     = "<function_call>"
 	functionCallClose    = "</function_call>"
-	invalidToolCallName  = "invalid_tool_call"
+	invalidToolCallName  = "aws_quick_invalid_tool_call"
 	toolPreambleCap      = 40 * 1024
 	schemaAnnotationCap  = 3072
 )
@@ -891,29 +891,42 @@ func validateToolArguments(schema any, args any) []string {
 	return problems
 }
 
+// prepareParsedCall turns one parsed client call into an OpenAI-compatible
+// reply and its shallow schema warnings. ok is false when tool_choice forces
+// a different tool.
+func (b *ToolBridge) prepareParsedCall(call parsedToolCall) (ToolCallReply, []string, bool) {
+	name := call.Name
+	if b.ChoiceMode == "function" && b.ChoiceName != "" && !strings.EqualFold(name, b.ChoiceName) {
+		return ToolCallReply{}, nil, false
+	}
+	var argErrors []string
+	if name != invalidToolCallName {
+		if schema, ok := b.schemas[name]; ok {
+			if problems := validateToolArguments(schema, call.Arguments); len(problems) > 0 {
+				argErrors = append(argErrors, fmt.Sprintf("%s: %s", name, strings.Join(problems, ", ")))
+			}
+		}
+	}
+	return ToolCallReply{
+		ID:        "call_" + strings.ReplaceAll(uuid(), "-", ""),
+		Name:      name,
+		Arguments: argsJSONString(call.Arguments),
+	}, argErrors, true
+}
+
 func (b *ToolBridge) repliesFromParsed(calls []parsedToolCall) ([]ToolCallReply, []string) {
 	replies := make([]ToolCallReply, 0, len(calls))
 	var argErrors []string
 	for _, call := range calls {
-		name := call.Name
-		if b.ChoiceMode == "function" && b.ChoiceName != "" && !strings.EqualFold(name, b.ChoiceName) {
+		reply, errs, ok := b.prepareParsedCall(call)
+		if !ok {
 			continue
 		}
 		if !b.Parallel && len(replies) >= 1 {
 			break
 		}
-		if name != invalidToolCallName {
-			if schema, ok := b.schemas[name]; ok {
-				if problems := validateToolArguments(schema, call.Arguments); len(problems) > 0 {
-					argErrors = append(argErrors, fmt.Sprintf("%s: %s", name, strings.Join(problems, ", ")))
-				}
-			}
-		}
-		replies = append(replies, ToolCallReply{
-			ID:        "call_" + strings.ReplaceAll(uuid(), "-", ""),
-			Name:      name,
-			Arguments: argsJSONString(call.Arguments),
-		})
+		argErrors = append(argErrors, errs...)
+		replies = append(replies, reply)
 	}
 	if len(argErrors) > 3 {
 		argErrors = argErrors[:3]
@@ -943,9 +956,10 @@ type toolTurnResult struct {
 // resend it.
 func resolveToolTurn(bridge *ToolBridge, res ChatResult) toolTurnResult {
 	if bridge == nil || !bridge.Active {
-		return toolTurnResult{OutText: res.Text}
+		return toolTurnResult{OutText: stripSources(res.Text)}
 	}
 	parsed := parseToolReply(res.Text, bridge)
+	parsed.Text = stripSources(parsed.Text)
 	replies, argErrors := bridge.repliesFromParsed(parsed.Calls)
 	nativeUsed := false
 	if len(replies) == 0 {

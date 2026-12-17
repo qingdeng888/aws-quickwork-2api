@@ -21,15 +21,17 @@
 - 客户端 `tools` / `functions` 通过默认为「如实 JSON」的 `need_tool` 文本约定桥接：模型输出 ```` ```json {"status":"need_tool","calls":[{"name":"...","input":{...}}]} ``` ````，代理解析后返回 OpenAI `tool_calls`，实际执行仍在客户端；`tool_convention: "tag"` 可回退旧的 `<tool_call>` 文本约定
 - 工具规范按 64 KB 单帧预算分级降级：完整 JSON schema（去注解、单工具超限时只保留必填字段）→ 紧凑类型签名 → 名称+描述 → 仅名称；与 Quick 内置 `web_search` 重名的客户端工具自动改名并在返回时还原
 - 解析器兼容 fenced/裸 JSON、内联 `need_tool` 对象、`<tool_call>` / `<client_tool_call>` / `<function_call>`、`tool_calls` / `tool_call` / `function_call` 包装与 `arguments` / `parameters` / `input` / `args` 字段；容错原始换行、非法转义和 Windows 路径；支持同一轮并行多个工具调用；未知工具与非工具 JSON 保留为文本
-- 工具参数按声明的 schema 做浅层校验（必填字段与顶层类型），违规项、截断或非法调用会在下一轮作为纠正提示；截断且没有其他输出时返回 `invalid_tool_call` 占位调用，避免 agent 客户端停在空回复
+- 工具参数按声明的 schema 做浅层校验（必填字段与顶层类型），违规项、截断或非法调用会在下一轮作为纠正提示；截断且没有其他输出时返回 `aws_quick_invalid_tool_call` 占位调用，避免 agent 客户端停在空回复
 - 复用 thread 时工具规范只在首轮完整发送，之后只补发新增工具和简短提醒，并按 `tool_spec_reanchor_turns` 周期重发完整规范；客户端返回工具结果后模型却只是纯文本回答时会自动提前重锚
 - 上游原生 `tool_start` / `tool_arguments` / `tool_progress` / `tool_call` / `tool_complete` / `message_complete.tool_calls` 若命中客户端声明的工具，会被识别为客户端工具调用并发送 `stop_generation` 中止本轮，避免 Quick 报 Unknown tool 后把调用改写成文本；Quick 自带工具过程可作为 `reasoning_content` 透出（`show_quick_tools`）
-- `thinking_delta` 转为 `reasoning_content`（流式与非流式）；历史中的 `assistant.tool_calls` / `role: tool` 仍会按文本渲染，供上游理解已有上下文
+- `thinking_delta` 转为 `reasoning_content`（流式与非流式）；历史中的 `assistant.tool_calls` / `role: tool` 按当前工具约定重写（JSON 模式转为 `need_tool` 块与 `Local CLI output` 文本，tag 模式转为 `[called tool ...]` 与 `[tool_result ...]`），供上游理解已有上下文
 - 多步 `turn_usage` 聚合时 prompt 侧取最后一步（含 `prompt_tokens_details.cached_tokens`）、completion 累加，并透传上游提供的 `cost` / `context_window` / `resolved_model_id`
+- 如实 JSON 模式的转录会把历史 `assistant.tool_calls` 重写成 `need_tool` 块、把 `role: tool` 重写成 `Local CLI output for ...`，并从 user 文本中去掉 `<system-reminder>`（其中的 `<task-notification>` 转为可信的后台任务输出，CLAUDE.md / AGENTS.md / `<user_instructions>` 提取进 `custom_prompt`）；Quick 的 `<sources>` 引用块也会被保守清理
+- `message_complete.payload.text` 在没有任何 `text_delta` 时作为全文兜底；`web_search_enabled` 只在实际声明客户端工具时置为 `false`，普通聊天不受影响
 - 每个账号持久化稳定设备 ID：登录时生成一次，之后作为 `outpostId` 出现在 WS URL、`session_connect`、`user_message` 与附件投递中；URL 还带每次连接随机的 `workingSessionId` 和来自 build stage 的 `channel`，握手会等待 `session_established` / `connected` 应答再发送消息，心跳使用 JSON `ping` 事件
 - 支持请求体 `reasoning_effort` / `thinking_effort` 或请求头 `X-Magpie-Effort`（`off` / `low` / `medium` / `high` / `max`）逐轮覆盖 `thinking_effort`
-- `system` / `developer` 消息与工具定义放在本轮 user 文本开头的 `[System instructions from the API caller]` 区块内；上游会忽略每轮 `system_prompt` 字段，并把 `custom_prompt` 当作低信任的个人偏好，user 轮次是唯一可靠送达调用方指令的通道
-- 64 KB 单帧预算按实际 JSON 字节计算：用户内容过大时优先走 out-of-band 附件（`upload-attachment` → DLP 扫描 → `files/upload`），WebSocket 只发送短引用与 `attachments` 元数据；附件只包含用户内容，调用方指令仍留在 WS 文本里。附件不可用时才裁剪、保留开头与结尾，避免直接返回 `request_too_large`
+- 默认通过 Quick 的逐轮 `custom_prompt` 通道送达调用方指令与工具说明（同时设置简短的 `system_prompt` 标签），转录与工具结果仍走 user 文本；需要旧行为时可用 `instruction_channel: "user_text"` 把 caller 指令放回 user 文本开头
+- 64 KB 单帧预算按实际 JSON 字节计算：用户内容过大时优先走 out-of-band 附件（`upload-attachment` → DLP 扫描 → `files/upload`），WebSocket 只发送短引用与 `attachments` 元数据；附件只包含用户内容，调用方指令仍留在 `custom_prompt`（或旧模式的 user 文本）中，与附件共享同一个 64 KB 帧预算并按需裁剪。附件不可用时才裁剪、保留开头与结尾，避免直接返回 `request_too_large`
 - `chat_agent_id` 可指定一个 QuickWork 自定义 agent，以替代默认内置 agent 的提示词与工具策略
 - `/admin` 密码保护的管理前端，与 `/v1` 共用端口和进程：账号列表 / 刷新 / 停用 / 删除、账号导出与增量导入、网页内完成 OAuth 登录（手动回填或本机回调）、配置编辑、请求日志与 Playground
 - 一条 `docker compose up -d` 即可部署：镜像由 GitHub Actions 构建并推送到 GHCR，`.env` 定义端口、管理密码与 API key
@@ -160,6 +162,7 @@ for chunk in client.chat.completions.create(
   "tool_convention": "json",
   "tool_spec_reanchor_turns": 6,
   "show_quick_tools": true,
+  "instruction_channel": "custom_prompt",
   "keep_sessions": false,
   "session_reuse": true,
   "session_ttl": "30m",
@@ -191,8 +194,9 @@ for chunk in client.chat.completions.create(
 | `thinking_effort` | 空 | `off`、`low`、`medium`、`high`、`max`；空=服务端默认，`off` 会显式发送关闭；请求里的 `reasoning_effort` / `thinking_effort` 或 `X-Magpie-Effort` 可逐轮覆盖 |
 | `chat_agent_id` | 空 | 指定 QuickWork 自定义 agent；服务端按该 agent 的 system prompt 与 tool policy 执行，用于隔离默认内置提示词和内置工具 |
 | `tool_convention` | `json` | 客户端工具约定：`json`（`need_tool` JSON 块，推荐）或 `tag`（旧 `<tool_call>` 文本约定） |
-| `tool_spec_reanchor_turns` | `6` | 复用 thread 时每隔多少轮重发一次完整工具规范；`0` 关闭周期重锚 |
+| `tool_spec_reanchor_turns` | `6` | `tag` 约定复用 thread 时每隔多少轮重发一次完整工具规范；`0` 关闭周期重锚（`json` 约定每轮在 `custom_prompt` 携带完整规范） |
 | `show_quick_tools` | `true` | 把 Quick 自带工具的 `tool_start` 作为 `reasoning_content` 提示透出 |
+| `instruction_channel` | `custom_prompt` | 调用方指令与工具说明的送达通道：`custom_prompt`（桌面端/插件实测，默认）或 `user_text`（旧版：拼在本轮 user 文本开头） |
 | `keep_sessions` | `false` | 关闭 `session_reuse` 时，是否保留上游会话 |
 | `session_reuse` | `true` | 以固定上游会话只送新增消息；同一会话固定使用原账号 |
 | `session_ttl` | `30m` | 会话闲置多久后从代理内存移除 |
@@ -373,26 +377,26 @@ sequenceDiagram
 
 ### 提示词与工具调用
 
-- `system` / `developer` 消息会按原顺序合并，与工具调用说明一起组成 caller 指令块，放在本轮 user 文本开头：`[System instructions from the API caller]` … `[End system instructions]`，后面才是 `[User message]` 与 transcript。
-- 这是为了适配上游实际行为：`user_message.payload.system_prompt` 会被服务端忽略（模型完全看不到），`custom_prompt` 会被当成低信任的个人偏好、可能被拒绝执行。放进 user 轮次的调用方指令则会被当作本轮任务，实测能稳定驱动工具调用与格式要求。
-- caller 指令块后面固定追加一条简短的中性 relay 说明：本轮通过 OpenAI 兼容 API 转发，调用方指令与随消息提供的工具调用说明定义本轮任务和工具，工具由调用方执行。刻意的「丢弃服务端提示词 / 忽略身份」措辞会触发上游的安全判断，使模型连正常指令一起拒绝，因此不使用。
+- 默认 `instruction_channel: "custom_prompt"` 与 magpie-aws-quick 对齐：调用方 `system` / `developer` 指令、调用上下文、纯文本格式说明和工具说明通过 `user_message.payload.custom_prompt` 发送；`system_prompt` 只设为一小句「Follow the application instructions supplied for this turn.」，用来替换上游的人设段，不承载调用方指令。转录只走 user 文本。
+- 这是参考项目在直连 OAuth / 本地 outpost 上实测的结果：`system_prompt` 的内容不会被模型读到，而 `custom_prompt` 是逐轮可见的指令通道。需要兼容旧行为或验证其他租户时，可设 `instruction_channel: "user_text"`，恢复 `[System instructions from the API caller]` … `[User message]` 的 user 文本框架。
+- 调用上下文会说明当前是外部应用驱动的直连会话、没有已连接设备，Quick 内置的本地文件/应用工具无法访问用户机器；有客户端工具时提示模型使用调用方工具，并附上纯文本格式说明（不输出 Quick 的 `<decision>` / `<option>` / sources UI 标签）。`tool_convention: "tag"` 还会附上 `web_search` 别名说明（`web_search` 以 `client_web_search` 暴露给模型，返回时还原原名）。
 - 默认 `tool_convention: "json"` 会把 `tools` / `functions` 渲染成如实的本地 CLI 工具约定：模型需要调用工具时只输出 ```` ```json {"status":"need_tool","calls":[{"name":"...","input":{...}}]} ``` ````，有足够信息时直接输出普通 Markdown。完整 JSON schema 优先；工具很多时按「完整 schema → 紧凑类型签名 → 名称+描述 → 仅名称」自动降级，单工具 schema 超过约 2 KB 时只保留 `keys` / `required`。`tool_convention: "tag"` 则回退旧的 `<tool_call>{"name":"...","arguments":{...}}</tool_call>` 约定。
-- 工具规范只在每条新 thread 首轮完整发送；复用 thread 的后续轮次只带简短提醒和新增工具的规范，避免每轮把几万字节 schema 留在 Quick 历史里消耗上下文。`tool_spec_reanchor_turns` 控制定期重发完整规范；如果客户端刚回传工具结果而模型只做了纯文本回答，下一轮会提前重锚。
+- `tool_convention: "json"` 时，完整的如实 JSON 工具说明每轮都随 `custom_prompt` 发送（与参考实现一致，避免小模型在长 thread 中把工具约定忘掉）；`tool_convention: "tag"` 时完整工具前言只在首轮 / 重锚轮放在 user 文本开头，复用 thread 的后续轮次只补发新增工具和简短提醒，`tool_spec_reanchor_turns` 控制定期重发完整规范。如果客户端刚回传工具结果而模型只做了纯文本回答，下一轮会提前重锚。
 - 解析器负责把上述文本约定转成 OpenAI `tool_calls`，同时兼容 `need_tool` 内联对象、整段 JSON、Markdown 代码块、`<tool_call>` / `<client_tool_call>` / `<function_call>`、`tool_calls` / `tool_call` / `function_call` 包装、`arguments` / `parameters` / `input` / `args` 字段、`functions.` 等前缀、大小写差异、唯一后缀与 `__` 分隔的 MCP 风格名称。原始换行、非法转义、Windows 路径和 `</tool_call>` 出现在 JSON 字符串里的情况也有容错；未知工具名或非工具 JSON 会保留为普通文本。
-- 参数会按调用方声明的 schema 做浅层校验（必填字段与顶层类型）；缺失或类型不符的调用仍会返回给客户端，同时把纠正信息附在下一轮。截断或非法 JSON 的工具请求如果在可见文本之外没有别的输出，会返回一个名为 `invalid_tool_call` 的占位调用，让 agent 客户端把错误结果回传并继续循环，下一轮提示模型重发。
+- 参数会按调用方声明的 schema 做浅层校验（必填字段与顶层类型）；缺失或类型不符的调用仍会返回给客户端，同时把纠正信息附在下一轮。截断或非法 JSON 的工具请求如果在可见文本之外没有别的输出，会返回一个名为 `aws_quick_invalid_tool_call` 的占位调用，让 agent 客户端把错误结果回传并继续循环，下一轮提示模型重发。
 - 并行调用：`need_tool` 的 `calls` 数组可包含多个调用，也支持同一回复中连续输出多个 `<tool_call>` 块；`parallel_tool_calls=false` 时只保留第一个。`tool_choice` 支持 OpenAI 字符串/对象与 Anthropic 风格的 `any` / `tool` 形状；`"none"` 关闭工具桥接。
 - 代理把解析结果转成 OpenAI `tool_calls`，但**不执行工具**；客户端执行后把结果作为 `role: tool` 发回，代理再转成文本上下文。
 - 上游原生 `tool_start` / `tool_arguments` / `tool_progress` / `tool_call` / `tool_complete` / `message_complete.tool_calls` 会被监听：命中客户端声明工具（含别名）的原生调用会被收为普通 `tool_calls`，并在 Quick 因 Unknown tool 重写文本前发送 `stop_generation` 结束本轮；复用 thread 的下一轮会把被中断的调用重新声明给模型。Quick 自带工具的 `tool_start` 可作为 `reasoning_content` 提示透出（`show_quick_tools`），`tool_progress.input_delta` 仍会累积参数。
 - 上游一个 WebSocket 帧内可能包含多条 event-stream 消息；解码器会按顺序全部处理，不会只取第一条。
 - 上游只输出 thinking、空白或零宽字符时，代理返回明确错误并带上 `completion_tokens`，不再返回空的 `finish_reason=stop`。`thinking_delta` 会作为 `reasoning_content` 透传（流式会实时发送 reasoning chunk）。
-- 有客户端工具时，可见文本仍会缓冲到本轮结束，再一次性发送文本和 `tool_calls`；reasoning 与无工具时的正文保持流式。非流式响应会在 `message.reasoning_content` 中带思考内容。
+- 流式响应使用与参考实现同款的增量解析器：可见正文随 `text_delta` 实时转发，完整工具调用块一解析完就作为 `tool_calls` chunk 发出（`<tool_call>` 标签跨 delta 切分、闭合标签在 JSON 字符串内、代码块里的示例等都能正确处理）；只有整段回复就是一个裸 JSON 对象时会等 `end()` 再解析。`reasoning_content` 同样实时发送。非流式响应会在 `message.reasoning_content` 中带思考内容。
 - 内置 agent 的 60K+ token 提示词、产品身份与内置工具仍由 QuickWork 服务端维护，无法通过 `user_message` 删除；调用方指令决定任务行为，但模型仍可能自称 AWS Quick。若需要彻底替换提示词与工具策略，在 `config.json` 设置 `chat_agent_id` 指向一个关闭内置工具、使用自定义 system prompt 的 QuickWork agent；代理会把该 ID 放进 `user_message.chat_agent_id`。
 
 ### 会话复用
 
 - 首轮发送完整 transcript，并记录上游 `thread_id` 与账号。
 - 后续请求若消息历史是上次已发送历史的前缀，只发送新增后缀；这样 64 KB 预算主要留给新消息。
-- 会话键优先使用 `X-Conversation-Id`，其次 `X-Thread-Id`、`X-Magpie-Session`、`X-Session-Id`、`X-Session-Affinity`；都没有时使用 caller system prompt（不含工具定义）加第一条非 system 消息的哈希。工具列表变化不会丢弃已有 thread：新增工具只补发新规范，已见过的工具走简短提醒。
+- 会话键优先使用 `X-Conversation-Id`，其次 `X-Thread-Id`、`X-Magpie-Session`、`X-Session-Id`、`X-Session-Affinity`；都没有时使用 caller system prompt（不含工具定义）加第一条非 system 消息的哈希。工具列表变化不会丢弃已有 thread：`json` 约定下新工具自然包含在下一轮完整规范里，`tag` 约定下只补发新工具并走简短提醒。
 - system prompt 变化、历史被编辑、或没有新增消息时，自动回退为完整 transcript + 新上游会话。
 - 同一会话的 `reasoning_effort` / `thinking_effort` 是逐轮字段，不会拆分 thread；`tool_choice` 与 `parallel_tool_calls` 也按轮生效。
 - 同一会话固定使用原账号；账号不可用或复用失败时，自动换账号并以完整 transcript 新建会话。
@@ -426,11 +430,11 @@ chat chatcmpl-... done status=ok account=1:social:user@example.com model=smart a
 ## 限制
 
 - 只实现聊天补全。`temperature`、`max_tokens`、`stop`、`response_format` 等采样参数不会传给上游；`n > 1` 会返回 400。
-- 上游 `user_message` 帧上限 64 KB。会话复用开启时通常只送新增消息；若单个 delta 仍超限，代理会先把该轮用户内容上传为上游附件（`POST /integration/quick-work/upload-attachment`、轮询 `attachment-dlp-status`、再以 `qbs-event` 投递到 `files/upload/<thread>`），WS 只送短引用和 `attachments` 元数据；附件必须在 DLP 返回 `ALLOW` 后才能使用，`WARN` 视为不可用。附件只放用户内容，调用方指令与工具定义留在 WS 文本中，避免模型把附件里的指令当成注入。附件路径失败、账号没有 `tenant_url`、gateway transport 或被 DLP 拒绝时，代理回退到裁剪：按实际 JSON 字节保留开头与结尾、裁剪中间内容，并记录 `user_message trimmed ...`；只有连最小帧都无法放入时才返回 `400 request_too_large`。
+- 上游 `user_message` 帧上限 64 KB。会话复用开启时通常只送新增消息；若单个 delta 仍超限，代理会先把该轮用户内容上传为上游附件（`POST /integration/quick-work/upload-attachment`、轮询 `attachment-dlp-status`、再以 `qbs-event` 投递到 `files/upload/<thread>`），WS 只送短引用和 `attachments` 元数据；附件必须在 DLP 返回 `ALLOW` 后才能使用，`WARN` 视为不可用。附件只放用户内容，调用方指令与工具定义留在 `custom_prompt` / user 文本中，避免模型把附件里的指令当成注入；它们与附件共享同一个 64 KB 帧，必要时会先裁剪 `text`，再裁剪 `custom_prompt`。附件路径失败、账号没有 `tenant_url`、gateway transport 或被 DLP 拒绝时，代理回退到裁剪：按实际 JSON 字节保留开头与结尾、裁剪中间内容，并记录 `user_message trimmed ...`；只有连最小帧都无法放入时才返回 `400 request_too_large`。
 - WebSocket 分片只影响传输层，上游重組後仍按單一 `user_message` 檢查 64 KB。多個 `user_message` 會被視為多輪；`mid_turn` 是 steering，`message_split` 是服務端輸出事件，不能用來拼接同一輪輸入。
-- 工具桥接使用文本协议，模型偶尔可能不遵守；有工具时可见正文会缓冲到本轮结束（reasoning 仍流式）。代理只解析并返回 `tool_calls`，不执行工具。默认的 `need_tool` JSON 约定在 fast/balanced/smart 上比旧 `<tool_call>` 措辞更可靠；若模型仍输出旧标签，解析器也会兜底识别。
+- 工具桥接使用文本协议，模型偶尔可能不遵守；整段回复是裸 JSON 工具请求时会缓冲到本轮结束，其余正文与工具调用增量流出。代理只解析并返回 `tool_calls`，不执行工具。默认的 `need_tool` JSON 约定在 fast/balanced/smart 上比旧 `<tool_call>` 措辞更可靠；若模型仍输出旧标签，解析器也会兜底识别。
 - 默认内置 agent 仍会在服务端附加约 60K token 的提示词和内置工具。调用方指令通过 user 轮次影响任务行为，但不能删除服务端上下文或改掉产品身份；需要彻底隔离时使用 `chat_agent_id` 指向自定义 agent。
-- 上游会忽略 `user_message.payload.system_prompt`，并把 `custom_prompt` 视为低信任偏好；代理因此不再使用这两个字段。caller 指令跟随 user 文本发送，已在 social 路径用真实账号验证；enterprise / gateway 仍待验证。
+- 默认使用 `custom_prompt` 发送指令，`system_prompt` 仅作人设标签；这是参考项目在 social 直连与本地 outpost 上的实测行为。若你的租户/路径表现不同，可切回 `instruction_channel: "user_text"`；enterprise / gateway 路径仍待真实账号验证。
 - 每个账号的 `device_id` 在登录/迁移时生成并保存在 SQLite（导出账号时一并导出）；旧数据库打开时会自动补列并补齐已有账号的设备 ID。`stable_device_id: false` 或显式 `outpost_id` 可改变默认行为。
 - 工具调用修复（下一轮纠正提示、原生调用中断后重新声明）依赖会话复用保存的 thread 状态；进程重启后首轮回到完整 transcript，会丢失这些一次性提示但不会影响代码执行。
 - `model` 会映射为上游 agent mode：`smart`、`fast`、`balanced`、`auto`。
@@ -438,6 +442,8 @@ chat chatcmpl-... done status=ok account=1:social:user@example.com model=smart a
 - social / enterprise 路径已做真实账号验证；`gateway` / `social_gateway` 的 CBOR 路径仍属实验性。
 - 上游 access token 通常约 1 小时到期，反代会按 `refresh_before` 自动刷新；也可手动执行 `quickproxy refresh`。refresh 响应未返回新的 ID token 时会保留旧值，用户信息接口短暂失败不会丢弃已刷新的 token。
 - 多账号轮询按请求选择账号，不按 token 用量或配额调度。
+- 尚未实现参考插件的 `splitContext` 多帧确认投递、空闲 watchdog / 中段截断续写、`clipArchive` 裁剪归档、以及用量配额探测与 pseudo-200 429 识别；超长用户输入由本项目的附件上传 + 裁剪流程处理，账号失败仍由 `max_attempts` 轮换重试。
+- 目前只支持把超长文本提示作为附件上传；OpenAI `image_url` / 图片块仍以 `[image]` / `[image: URL]` 占位文本转发，尚未实现参考插件的内联图片和云端图片上传。
 - 上游接口可能随官方客户端更新而变化；若登录或聊天失败，先重新执行 `quickproxy login`。
 - 本项目与 Amazon / AWS 无关联，不提供任何服务保证。
 

@@ -119,6 +119,7 @@ func ApplyEnv(cfg *Config, lookup LookupEnv) ([]string, error) {
 		{"TOOL_CONVENTION", text(&cfg.ToolConvention)},
 		{"TOOL_SPEC_REANCHOR_TURNS", number(&cfg.ToolSpecReanchorTurns)},
 		{"SHOW_QUICK_TOOLS", boolean(&cfg.ShowQuickTools)},
+		{"INSTRUCTION_CHANNEL", text(&cfg.InstructionChannel)},
 		{"KEEP_SESSIONS", boolean(&cfg.KeepSessions)},
 		{"SESSION_REUSE", boolean(&cfg.SessionReuse)},
 		{"SESSION_TTL", duration(&cfg.SessionTTL)},

@@ -869,6 +869,10 @@ function renderConfig() {
             <option value="json" ${cfg.tool_convention === 'json' ? 'selected' : ''}>json（need_tool 块，推荐）</option>
             <option value="tag" ${cfg.tool_convention === 'tag' ? 'selected' : ''}>tag（旧 &lt;tool_call&gt; 文本）</option>
           </select>`)}
+          ${field('指令通道 instruction_channel', `<select id="cfg-instruction-channel">
+            <option value="custom_prompt" ${cfg.instruction_channel === 'custom_prompt' ? 'selected' : ''}>custom_prompt（推荐，桌面端实测）</option>
+            <option value="user_text" ${cfg.instruction_channel === 'user_text' ? 'selected' : ''}>user_text（旧版：拼在 user 文本开头）</option>
+          </select>`, '调用方指令与工具说明通过哪个字段送达上游')}
           ${field('工具规范重锚 tool_spec_reanchor_turns', `<input type="number" id="cfg-tool-reanchor" min="0" max="100" value="${esc(cfg.tool_spec_reanchor_turns)}" />`, '复用 thread 时每隔几轮重发一次完整工具规范；0 关闭')}
           ${field('显示 Quick 内置工具 show_quick_tools', `<select id="cfg-show-quick-tools">
             <option value="true" ${cfg.show_quick_tools ? 'selected' : ''}>开启（作为 reasoning_content 提示）</option>
@@ -948,6 +952,7 @@ async function saveConfig(button) {
     tool_convention: value('cfg-tool-convention'),
     tool_spec_reanchor_turns: Number(value('cfg-tool-reanchor')),
     show_quick_tools: value('cfg-show-quick-tools') === 'true',
+    instruction_channel: value('cfg-instruction-channel'),
     oauth: {
       provider: value('cfg-oauth-provider'),
       build_stage: value('cfg-oauth-stage'),

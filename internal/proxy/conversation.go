@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -25,12 +26,13 @@ type conversation struct {
 	// Tool state for a reused upstream thread. The full tool spec is sent once
 	// per thread, tool additions only send their new specs, and argument /
 	// dropped-call corrections ride the next turn.
-	toolNames     map[string]bool
-	specTurns     int
-	argErrors     []string
-	droppedReason string
-	droppedName   string
-	salvageCalls  []ToolCallReply
+	toolNames      map[string]bool
+	toolConvention string
+	specTurns      int
+	argErrors      []string
+	droppedReason  string
+	droppedName    string
+	salvageCalls   []ToolCallReply
 }
 
 func (c *conversation) touch() {
@@ -51,6 +53,7 @@ func (c *conversation) reset() {
 	c.messages = nil
 	c.systemPrompt = ""
 	c.toolNames = nil
+	c.toolConvention = ""
 	c.specTurns = 0
 	c.argErrors = nil
 	c.droppedReason = ""
@@ -61,7 +64,7 @@ func (c *conversation) reset() {
 // correctionPrefix renders the notes a reused thread carries into its next
 // turn: invalid-argument feedback, tools interrupted by native-channel
 // salvage, and an incomplete tool request that the next turn should resend.
-func (c *conversation) correctionPrefix(convention string) string {
+func (c *conversation) correctionPrefix(convention string, bridge *ToolBridge) string {
 	var parts []string
 	if len(c.argErrors) > 0 {
 		parts = append(parts, fmt.Sprintf(
@@ -71,12 +74,22 @@ func (c *conversation) correctionPrefix(convention string) string {
 	if len(c.salvageCalls) > 0 {
 		lines := make([]string, 0, len(c.salvageCalls))
 		for _, call := range c.salvageCalls {
-			lines = append(lines, fmt.Sprintf("[called tool %s(%s)]", call.Name, call.Arguments))
+			name := mapUpstreamName(call.Name, bridge)
+			lines = append(lines, fmt.Sprintf("[called tool %s(%s)]", name, call.Arguments))
 		}
 		body := "assistant: " + strings.Join(lines, "\n")
 		if convention == "tag" {
 			parts = append(parts, "[Your previous turn was interrupted after you called these tools; the client executed them. Ignore any \"Unknown tool\" error recorded for them: they run on the client, so keep calling client tools with <tool_call> blocks.]\n"+body)
 		} else {
+			calls := make([]any, 0, len(c.salvageCalls))
+			for _, call := range c.salvageCalls {
+				calls = append(calls, map[string]any{
+					"name":  mapUpstreamName(call.Name, bridge),
+					"input": argsInputObject(call.Arguments),
+				})
+			}
+			payload, _ := json.Marshal(map[string]any{"status": "need_tool", "calls": calls})
+			body = "assistant: ```json\n" + string(payload) + "\n```"
 			parts = append(parts, "[Your previous turn was interrupted after you called these tools; the client executed them. Ignore any \"Unknown tool\" error recorded for them: they run on the client, so keep requesting client tools with ```json need_tool blocks.]\n"+body)
 		}
 	}

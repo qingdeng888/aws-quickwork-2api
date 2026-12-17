@@ -42,13 +42,19 @@ func NewUpstream(cfg *config.Config) *Upstream {
 
 // ChatInput is one upstream turn.
 type ChatInput struct {
-	Prompt         string
-	Model          string
-	ThreadID       string
-	Title          string
-	SystemPrompt   string
-	ChatAgentID    string
-	ThinkingEffort string
+	Prompt string
+	// TextPrefix is prepended to the user text only when UseCustomPrompt is
+	// set (the tag-convention tool preamble). Caller instructions travel in
+	// SystemPrompt via custom_prompt in that mode.
+	TextPrefix      string
+	UseCustomPrompt bool
+	SetSystemPrompt bool
+	Model           string
+	ThreadID        string
+	Title           string
+	SystemPrompt    string
+	ChatAgentID     string
+	ThinkingEffort  string
 	// ClientTools holds the caller's tool names (original and any upstream
 	// alias). Native tool events naming one of them are salvaged as regular
 	// client tool calls and stop the upstream turn before it rewrites them.
@@ -248,8 +254,14 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		})
 	}
 
+	textFor := func(transcript string) string {
+		if in.UseCustomPrompt {
+			return joinNonEmpty(in.TextPrefix, transcript)
+		}
+		return relayPrompt(in.SystemPrompt, transcript)
+	}
 	payload := map[string]any{
-		"text":               relayPrompt(in.SystemPrompt, in.Prompt),
+		"text":               textFor(in.Prompt),
 		"send_origin":        "programmatic",
 		"had_physical_input": false,
 		"surfaceType":        sess.Surface,
@@ -261,20 +273,30 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		"agent_mode":         in.Model,
 		"user_timezone":      u.cfg.Timezone,
 		"user_locale":        u.cfg.Locale,
-		"chat_agent_id":      nil,
 		"auto_routing":       false,
-		"web_search_enabled": false,
 		"pre_approved_tools": []any{},
 		"preload_skills":     []any{},
 		"panel_edits":        []any{},
-		"custom_prompt":      nil,
+	}
+	if len(in.ClientTools) > 0 {
+		// Quick's runtime otherwise injects a server-side search prohibition
+		// that can bypass the caller's tools. Leave normal chats untouched.
+		payload["web_search_enabled"] = false
+	}
+	if in.UseCustomPrompt {
+		if strings.TrimSpace(in.SystemPrompt) != "" {
+			payload["custom_prompt"] = in.SystemPrompt
+			if in.SetSystemPrompt {
+				payload["system_prompt"] = "Follow the application instructions supplied for this turn."
+			}
+		}
 	}
 	if id := strings.TrimSpace(in.ChatAgentID); id != "" {
 		payload["chat_agent_id"] = id
 	}
-	// The service ignores a per-turn "system_prompt" field and treats
-	// "custom_prompt" as low-trust saved preferences, so caller instructions are
-	// carried at the head of the user_message text instead (see relayPrompt).
+	// Instructions travel either through Quick's per-turn custom_prompt
+	// channel (reference-verified desktop behavior) or, in legacy user_text
+	// mode, at the head of the user turn (see relayPrompt).
 	effort := strings.TrimSpace(in.ThinkingEffort)
 	if effort == "" {
 		effort = strings.TrimSpace(u.cfg.ThinkingEffort)
@@ -297,13 +319,14 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 				if attErr != nil {
 					log.Printf("user_message attachment unavailable thread=%s bytes=%d: %v", threadID, len(in.Prompt), attErr)
 				} else if att.Path != "" {
-					payload["text"] = relayPrompt(in.SystemPrompt, attachmentShortText(att.Name))
+					payload["text"] = textFor(attachmentShortText(att.Name))
 					meta := map[string]any{
-						"type":     "file",
-						"name":     att.Name,
-						"size":     att.Size,
-						"mimeType": attachmentMimeType,
-						"path":     att.Path,
+						"type":          "file",
+						"name":          att.Name,
+						"size":          att.Size,
+						"mimeType":      attachmentMimeType,
+						"path":          att.Path,
+						"contentSha256": att.SHA256,
 					}
 					if att.ID != "" {
 						meta["attachmentId"] = att.ID
@@ -890,7 +913,8 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		case "message_complete":
 			sawMessageComplete = true
 			var p struct {
-				ContinuationExpected bool `json:"continuation_expected"`
+				Text                 string `json:"text"`
+				ContinuationExpected bool   `json:"continuation_expected"`
 				ToolCalls            []struct {
 					ID         string          `json:"id"`
 					ToolCallID string          `json:"tool_call_id"`
@@ -905,6 +929,17 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				} `json:"tool_calls"`
 			}
 			_ = json.Unmarshal(env.Payload, &p)
+			if text.Len() == 0 && p.Text != "" {
+				// Deltas may be dropped; the complete payload carries the full
+				// text. Only when no delta arrived, so nothing is double-counted.
+				text.WriteString(p.Text)
+				if onEvent != nil {
+					if err := onEvent(StreamEvent{Type: "text", Text: p.Text}); err != nil {
+						res, _ := finish()
+						return res, err
+					}
+				}
+			}
 			for _, item := range p.ToolCalls {
 				id := item.ID
 				if id == "" {
@@ -1090,25 +1125,44 @@ func fitUserMessage(payload map[string]any) error {
 	}
 	original := len(body)
 	text, _ := payload["text"].(string)
+	shrinkField := func(field, marker string, minKeep int) error {
+		value, _ := payload[field].(string)
+		if len(value) == 0 {
+			return nil
+		}
+		payload[field] = shrinkToLimitMin(value, func(s string) ([]byte, error) {
+			payload[field] = s
+			return wrap()
+		}, marker, minKeep)
+		var err error
+		body, err = wrap()
+		return err
+	}
 
 	// 1. The prompt text is the normal overflow source; trim its middle first.
 	if len(text) > 4096 {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
+		if err := shrinkField("text", textTrimMarker, 4096); err != nil {
 			return err
 		}
 	}
 
-	// 2. If metadata plus text still overflow, shrink text down to the marker.
+	// 2. Caller instructions may be the next-largest field (custom_prompt).
+	if len(body) > maxUserMessageBytes {
+		if err := shrinkField("custom_prompt", instructionsTrimMarker, 1024); err != nil {
+			return err
+		}
+	}
+
+	// 3. If metadata plus text still overflow, shrink text down to the marker.
 	if len(body) > maxUserMessageBytes && text != "" {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
+		if err := shrinkField("text", textTrimMarker, 4096); err != nil {
+			return err
+		}
+	}
+
+	// 4. Last resort: shrink the instructions alongside the text.
+	if len(body) > maxUserMessageBytes {
+		if err := shrinkField("custom_prompt", instructionsTrimMarker, 1024); err != nil {
 			return err
 		}
 	}
@@ -1120,12 +1174,19 @@ func fitUserMessage(payload map[string]any) error {
 	return nil
 }
 
-const textTrimMarker = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
+const (
+	textTrimMarker         = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
+	instructionsTrimMarker = "\n\n[instructions trimmed to fit the upstream 64 KB frame limit]\n\n"
+)
 
 // shrinkToLimit removes bytes from the middle of s until wrap(s) fits. It
 // preserves the beginning and the end, so recent context and trailing
 // authority notices survive.
 func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) string {
+	return shrinkToLimitMin(s, wrap, marker, 4096)
+}
+
+func shrinkToLimitMin(s string, wrap func(string) ([]byte, error), marker string, minKeep int) string {
 	out := s
 	for range 6 {
 		body, err := wrap(out)
@@ -1133,7 +1194,7 @@ func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) s
 			return out
 		}
 		over := len(body) - maxUserMessageBytes
-		next := shrinkMiddle(out, over, marker)
+		next := shrinkMiddleMin(out, over, marker, minKeep)
 		if next == out {
 			return out
 		}
@@ -1146,7 +1207,13 @@ func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) s
 // retained text from the head and 3/4 from the tail. Slices are adjusted to
 // UTF-8 rune boundaries so the JSON stays valid.
 func shrinkMiddle(s string, remove int, marker string) string {
-	const minKeep = 4096
+	return shrinkMiddleMin(s, remove, marker, 4096)
+}
+
+func shrinkMiddleMin(s string, remove int, marker string, minKeep int) string {
+	if minKeep <= 0 {
+		minKeep = 4096
+	}
 	target := len(s) - remove - len(marker)
 	if target < minKeep {
 		target = minKeep

@@ -87,14 +87,18 @@ type Config struct {
 	// ToolConvention selects how client tools are described to the model:
 	// "json" (honest need_tool JSON blocks, works on fast/balanced/smart) or
 	// "tag" (legacy <tool_call> markers).
-	ToolConvention        string   `json:"tool_convention"`
-	ToolSpecReanchorTurns int      `json:"tool_spec_reanchor_turns"`
-	ShowQuickTools        bool     `json:"show_quick_tools"`
-	KeepSessions          bool     `json:"keep_sessions"`
-	SessionReuse          bool     `json:"session_reuse"`
-	SessionTTL            Duration `json:"session_ttl"`
-	OAuth                 OAuth    `json:"oauth"`
-	WebUI                 *WebUI   `json:"webui,omitempty"`
+	ToolConvention        string `json:"tool_convention"`
+	ToolSpecReanchorTurns int    `json:"tool_spec_reanchor_turns"`
+	ShowQuickTools        bool   `json:"show_quick_tools"`
+	// InstructionChannel selects how caller instructions reach the model:
+	// "custom_prompt" (desktop/plugin-verified channel, default) or "user_text"
+	// (legacy behavior: instructions prepended to the user turn).
+	InstructionChannel string   `json:"instruction_channel"`
+	KeepSessions       bool     `json:"keep_sessions"`
+	SessionReuse       bool     `json:"session_reuse"`
+	SessionTTL         Duration `json:"session_ttl"`
+	OAuth              OAuth    `json:"oauth"`
+	WebUI              *WebUI   `json:"webui,omitempty"`
 
 	// Path is the absolute config file path; not serialized.
 	Path string `json:"-"`
@@ -120,6 +124,7 @@ func Default() Config {
 		ToolConvention:        "json",
 		ToolSpecReanchorTurns: 6,
 		ShowQuickTools:        true,
+		InstructionChannel:    "custom_prompt",
 		KeepSessions:          false,
 		SessionReuse:          true,
 		SessionTTL:            Duration(30 * time.Minute),
@@ -226,6 +231,9 @@ func applyDefaults(c *Config) {
 	if strings.TrimSpace(c.ToolConvention) == "" {
 		c.ToolConvention = d.ToolConvention
 	}
+	if strings.TrimSpace(c.InstructionChannel) == "" {
+		c.InstructionChannel = d.InstructionChannel
+	}
 	if c.ToolSpecReanchorTurns < 0 {
 		c.ToolSpecReanchorTurns = d.ToolSpecReanchorTurns
 	}
@@ -275,6 +283,12 @@ func (c *Config) validate() error {
 		c.ToolConvention = strings.ToLower(strings.TrimSpace(c.ToolConvention))
 	default:
 		return fmt.Errorf("tool_convention must be json or tag")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.InstructionChannel)) {
+	case "custom_prompt", "user_text":
+		c.InstructionChannel = strings.ToLower(strings.TrimSpace(c.InstructionChannel))
+	default:
+		return fmt.Errorf("instruction_channel must be custom_prompt or user_text")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.ThinkingEffort)) {
 	case "", "off", "low", "medium", "high", "max":

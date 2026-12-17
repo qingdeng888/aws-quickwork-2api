@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,10 +25,10 @@ const (
 	attachmentPromptSuffix  = ".txt"
 	attachmentMimeType      = "text/plain"
 	attachmentMinPromptSize = 8 * 1024
-	// The desktop client polls the DLP verdict every 1.5 s for up to 60
-	// attempts (90 s); match that budget so larger files are not cut short.
+	// The reference plugin polls the DLP verdict every 1.5 s for up to 40
+	// attempts (60 s); a verdict is only usable when policyAction is ALLOW.
 	attachmentPollInterval = 1500 * time.Millisecond
-	attachmentPollAttempts = 60
+	attachmentPollAttempts = 40
 )
 
 // attachmentError marks a failure in the out-of-band path that should fall
@@ -44,10 +46,11 @@ var attachmentHTTPClient = &http.Client{Timeout: 2 * time.Minute}
 
 // attachmentRef is the metadata referenced from user_message.payload.attachments.
 type attachmentRef struct {
-	ID   string
-	Path string
-	Name string
-	Size int
+	ID     string
+	Path   string
+	Name   string
+	Size   int
+	SHA256 string
 }
 
 // attachmentPromptName returns a per-message file name so a later upload in the
@@ -89,7 +92,8 @@ func shouldAttachPrompt(promptSize int) bool {
 // uploadPromptAttachment performs the three-step out-of-band upload. It
 // returns the server-side path and attachment id that go on the user_message.
 func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name string, data []byte) (attachmentRef, error) {
-	ref := attachmentRef{Name: name, Size: len(data)}
+	sum := sha256.Sum256(data)
+	ref := attachmentRef{Name: name, Size: len(data), SHA256: hex.EncodeToString(sum[:])}
 	if sess == nil {
 		return ref, attachErr("attachment upload: no session")
 	}
@@ -202,19 +206,17 @@ func waitAttachmentDLP(ctx context.Context, base, token, attachmentID string) er
 		status := strings.ToUpper(strings.TrimSpace(out.DLPJobStatus))
 		action := strings.ToUpper(strings.TrimSpace(out.PolicyAction))
 		switch action {
-		case "ALLOW":
-			return nil
 		case "BLOCK", "DENY", "REJECT", "WARN":
 			return attachErr("attachment blocked by DLP (%s)", action)
 		}
 		switch status {
-		case "SKIPPED", "NOT_APPLICABLE", "DISABLED":
+		case "COMPLETED", "SKIPPED", "NOT_APPLICABLE":
+			if action != "ALLOW" {
+				return attachErr("attachment DLP policy %s did not allow the file", action)
+			}
 			return nil
 		case "FAILED", "ERROR":
 			return attachErr("attachment DLP scan failed (%s)", status)
-		case "COMPLETED":
-			// The job finished without an explicit allow verdict.
-			return attachErr("attachment DLP completed without an allow verdict")
 		}
 	}
 	return attachErr("attachment DLP scan did not settle")

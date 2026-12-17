@@ -56,6 +56,7 @@ type configForm struct {
 	ToolConvention        string    `json:"tool_convention"`
 	ToolSpecReanchorTurns int       `json:"tool_spec_reanchor_turns"`
 	ShowQuickTools        bool      `json:"show_quick_tools"`
+	InstructionChannel    string    `json:"instruction_channel"`
 	KeepSessions          bool      `json:"keep_sessions"`
 	SessionReuse          bool      `json:"session_reuse"`
 	SessionTTL            string    `json:"session_ttl"`
@@ -90,6 +91,7 @@ func formFromConfig(cfg *config.Config) configForm {
 		ToolConvention:        cfg.ToolConvention,
 		ToolSpecReanchorTurns: cfg.ToolSpecReanchorTurns,
 		ShowQuickTools:        cfg.ShowQuickTools,
+		InstructionChannel:    cfg.InstructionChannel,
 		KeepSessions:          cfg.KeepSessions,
 		SessionReuse:          cfg.SessionReuse,
 		SessionTTL:            humanDuration(cfg.SessionTTL),
@@ -202,6 +204,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		"tool_convention":          form.ToolConvention,
 		"tool_spec_reanchor_turns": form.ToolSpecReanchorTurns,
 		"show_quick_tools":         form.ShowQuickTools,
+		"instruction_channel":      form.InstructionChannel,
 		"keep_sessions":            form.KeepSessions,
 		"session_reuse":            form.SessionReuse,
 		"session_ttl":              form.SessionTTL,
@@ -380,6 +383,15 @@ func normalizeForm(input configForm) (configForm, error) {
 	if form.ToolSpecReanchorTurns < 0 || form.ToolSpecReanchorTurns > 100 {
 		return form, errors.New("tool_spec_reanchor_turns must be between 0 and 100")
 	}
+	form.InstructionChannel = strings.ToLower(strings.TrimSpace(form.InstructionChannel))
+	if form.InstructionChannel == "" {
+		form.InstructionChannel = "custom_prompt"
+	}
+	switch form.InstructionChannel {
+	case "custom_prompt", "user_text":
+	default:
+		return form, errors.New("instruction_channel must be custom_prompt or user_text")
+	}
 	form.Timezone = strings.TrimSpace(form.Timezone)
 	if form.Timezone == "" {
 		form.Timezone = "UTC"
@@ -462,6 +474,7 @@ func diffConfig(fileCfg, running *config.Config) []string {
 	add(fileCfg.ToolConvention != running.ToolConvention, "tool_convention")
 	add(fileCfg.ToolSpecReanchorTurns != running.ToolSpecReanchorTurns, "tool_spec_reanchor_turns")
 	add(fileCfg.ShowQuickTools != running.ShowQuickTools, "show_quick_tools")
+	add(fileCfg.InstructionChannel != running.InstructionChannel, "instruction_channel")
 	add(fileCfg.KeepSessions != running.KeepSessions, "keep_sessions")
 	add(fileCfg.SessionReuse != running.SessionReuse, "session_reuse")
 	add(fileCfg.SessionTTL != running.SessionTTL, "session_ttl")

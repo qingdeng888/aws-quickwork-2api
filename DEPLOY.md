@@ -266,6 +266,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 | `THINKING_EFFORT` | 同名 | 空 / `off` / `low` / `medium` / `high` / `max` |
 | `STABLE_DEVICE_ID` / `OUTPOST_ID` / `WORKING_SESSION_ID` | 同名 | 设备指纹；留空自动生成并持久化每账号设备 ID |
 | `TOOL_CONVENTION` / `TOOL_SPEC_REANCHOR_TURNS` / `SHOW_QUICK_TOOLS` | 同名 | 客户端工具约定与复用 thread 的工具规范重锚 |
+| `INSTRUCTION_CHANNEL` | 同名 | 调用方指令送达通道：`custom_prompt`（默认）或 `user_text` |
 | `SESSION_REUSE` / `SESSION_TTL` / `KEEP_SESSIONS` | 同名 | 上游会话策略 |
 | `OAUTH_PROVIDER` / `OAUTH_STAGE` / `OAUTH_REGION` / `OAUTH_CALLBACK_PORT` / `OAUTH_TIMEOUT` | 同名 | 网页内登录的预填值 |
 | `WEBUI_ENABLED` / `WEBUI_PASSWORD` / `WEBUI_PASSWORD_HASH` / `WEBUI_SESSION_TTL` / `WEBUI_MAX_ATTEMPTS` / `WEBUI_TRUST_PROXY` | `webui.*` | 管理界面；`_HASH` 优先于 `_PASSWORD` |

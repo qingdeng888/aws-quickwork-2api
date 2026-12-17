@@ -358,3 +358,100 @@ func TestChatHandshakeErrorFailsFast(t *testing.T) {
 		t.Fatalf("err = %v, want handshake error", err)
 	}
 }
+
+func TestChatCustomPromptPayloadAndMessageCompleteFallback(t *testing.T) {
+	report := make(chan error, 1)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sendErr := func(err error) {
+			select {
+			case report <- err:
+			default:
+			}
+		}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			sendErr(err)
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			ev, err := readClientFrame(c)
+			if err != nil {
+				sendErr(err)
+				return
+			}
+			if ev["type"] == "session_connect" {
+				break
+			}
+		}
+		_ = writeServerEvent(c, map[string]any{"type": "session_established", "payload": map[string]any{}})
+		for {
+			ev, err := readClientFrame(c)
+			if err != nil {
+				sendErr(err)
+				return
+			}
+			if ev["type"] != "user_message" {
+				continue
+			}
+			payload, _ := ev["payload"].(map[string]any)
+			if payload["text"] != "preamble\n\ntranscript" {
+				sendErr(fmt.Errorf("text = %#v", payload["text"]))
+			}
+			if payload["custom_prompt"] != "follow rules" {
+				sendErr(fmt.Errorf("custom_prompt = %#v", payload["custom_prompt"]))
+			}
+			if payload["system_prompt"] != "Follow the application instructions supplied for this turn." {
+				sendErr(fmt.Errorf("system_prompt = %#v", payload["system_prompt"]))
+			}
+			if payload["web_search_enabled"] != false {
+				sendErr(fmt.Errorf("web_search_enabled = %#v", payload["web_search_enabled"]))
+			}
+			if _, ok := payload["chat_agent_id"]; ok {
+				sendErr(fmt.Errorf("unexpected chat_agent_id = %#v", payload["chat_agent_id"]))
+			}
+			break
+		}
+		_ = writeServerEvent(c, map[string]any{"type": "message_complete", "payload": map[string]any{
+			"text": "hello world", "continuation_expected": false,
+		}})
+		_ = writeServerEvent(c, map[string]any{"type": "stream_ended", "payload": map[string]any{}})
+		sendErr(nil)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	u := NewUpstream(&cfg)
+	sess := &Session{
+		JWT: "jwt", WSHost: strings.Replace(srv.URL, "http://", "ws://", 1),
+		Provider: "social", Surface: "QUICK_WORK_DESKTOP_WINDOWS", OutpostID: "dev", WorkingSessionID: "ws", Channel: "prod",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var gotText strings.Builder
+	res, err := u.Chat(ctx, sess, ChatInput{
+		Prompt: "transcript", TextPrefix: "preamble", UseCustomPrompt: true, SetSystemPrompt: true,
+		SystemPrompt: "follow rules", Model: "smart", ClientTools: map[string]bool{"Read": true},
+	}, func(ev StreamEvent) error {
+		if ev.Type == "text" {
+			gotText.WriteString(ev.Text)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if res.Text != "hello world" || gotText.String() != "hello world" {
+		t.Fatalf("text fallback = %q / %q", res.Text, gotText.String())
+	}
+	select {
+	case err := <-report:
+		if err != nil {
+			t.Fatalf("fake server: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake server did not finish")
+	}
+}
